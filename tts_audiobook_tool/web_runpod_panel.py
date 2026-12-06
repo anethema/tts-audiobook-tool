@@ -31,7 +31,8 @@ RUNPOD_CSS = """
 #studio-audiobook-generation:not(:has(#studio-render-backend input[value="runpod"]:checked)) #studio-runpod-controls {
     display: none;
 }
-#studio-audiobook-generation:has(#studio-render-backend input[value="runpod"]:checked) .studio-local-render {
+#studio-audiobook-generation:has(#studio-render-backend input[value="runpod"]:checked)
+    :is(.studio-local-render, .form:has(> .studio-local-render:only-child)) {
     display: none;
 }
 """
