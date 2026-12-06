@@ -154,6 +154,41 @@ def test_parent_delivers_the_last_snapshot_from_a_finished_child(monkeypatch, tm
         assert all("assembling" not in snapshot for snapshot in snapshots)
 
 
+def test_progress_replace_collision_does_not_abort_book_render(monkeypatch, tmp_path):
+    writes = []
+    write_json = web_models._write_json
+
+    def render(_session, _voices, *, on_telemetry, **_):
+        on_telemetry(BookRenderTelemetry(0, 2))
+        on_telemetry(BookRenderTelemetry(2, 2))
+        return None
+
+    def run(command, **_):
+        web_models._worker(Path(command[-1]))
+        return SimpleNamespace(poll=lambda: 0)
+
+    def write(path, data):
+        if path.name == "progress.json":
+            writes.append(data["processed"])
+            if data["processed"] == 0 or writes.count(2) == 1:
+                error = PermissionError("The progress file is open for reading")
+                error.winerror = 5
+                raise error
+        write_json(path, data)
+
+    monkeypatch.setattr(web_render, "render_book", render)
+    monkeypatch.setattr(web_render.ModelWorker, "shutdown", lambda: None)
+    monkeypatch.setattr(web_models.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(web_models, "_python_for", lambda _: Path(sys.executable))
+    monkeypatch.setattr(web_models.subprocess, "Popen", run)
+    monkeypatch.setattr(web_models, "_write_json", write)
+
+    updates = []
+    assert web_models.render_model_book("fake", book_session(tmp_path), {}, on_telemetry=updates.append) is None
+    assert writes == [0, 0, 0, 2, 2]
+    assert updates == [BookRenderTelemetry(2, 2)]
+
+
 def test_live_assembly_snapshot_does_not_repeat_the_completed_segment_count(monkeypatch, tmp_path):
     updates = []
     progress = []

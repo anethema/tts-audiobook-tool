@@ -102,6 +102,7 @@ elif "action" not in payload:
 
 
 def test_stopping_a_synthesis_process_drains_its_console(monkeypatch):
+    monkeypatch.setattr(web_models, "_STOP_GRACE_SECONDS", 0.25)
     processes = _substitute_worker(monkeypatch, """
 import sys
 import time
@@ -123,6 +124,68 @@ time.sleep(20)
     assert output == ["started\n"]
     assert processes[0][0].poll() is not None
     assert not processes[0][1].exists()
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix-signal", "windows-request"])
+def test_synthesis_cancellation_lets_a_worker_finish_cleanup(monkeypatch, windows):
+    if not windows and sys.platform == "win32":
+        pytest.skip("POSIX signal test")
+    monkeypatch.setattr(web_models, "_WINDOWS", windows)
+    processes = _substitute_worker(monkeypatch, f"""
+from pathlib import Path
+import sys
+from tts_audiobook_tool import app_support, web_models
+
+web_models._WINDOWS = {windows!r}
+with web_models._worker_cancellation(Path(sys.argv[1])) as cancelled:
+    print("started", flush=True)
+    if not cancelled.wait(5):
+        sys.exit("cancellation was not delivered to the worker")
+    print("cleaned up", flush=True)
+""")
+    output = []
+    cancelled = Event()
+
+    def record(chunk):
+        output.append(chunk)
+        if "started" in chunk:
+            cancelled.set()
+
+    with pytest.raises(web_models.ModelRunError, match="Generation stopped"):
+        web_models.render_model_sample(
+            "fake", "Hello.", web_render.RenderVoice(), on_console=record, cancel_event=cancelled,
+        )
+    process, directory = processes[0]
+    assert "".join(output) == "started\ncleaned up\n"
+    assert process.returncode == 0
+    assert not directory.exists()
+
+
+def test_windows_cancel_fallback_stops_only_the_owned_process_tree(monkeypatch, tmp_path):
+    import psutil
+
+    calls = []
+    parent = SimpleNamespace(pid=45, poll=lambda: None, kill=lambda: calls.append("parent"))
+    child = SimpleNamespace(kill=lambda: calls.append("child"))
+
+    def wait(timeout):
+        assert (tmp_path / web_models._CANCEL_REQUEST).exists()
+        if timeout == web_models._STOP_GRACE_SECONDS:
+            raise subprocess.TimeoutExpired("render", timeout)
+        calls.append("wait")
+
+    def find_parent(pid):
+        assert pid == parent.pid
+        return SimpleNamespace(children=lambda recursive: [child] if recursive else [])
+
+    parent.wait = wait
+    monkeypatch.setattr(web_models, "_WINDOWS", True)
+    monkeypatch.setattr(psutil, "Process", find_parent)
+    monkeypatch.setattr(psutil, "wait_procs", lambda children, timeout: calls.extend(children))
+
+    web_models._stop(parent, tmp_path)
+
+    assert calls == ["parent", "child", "wait", child]
 
 
 def test_native_worker_output_reuses_operation_scoping_and_saved_log(monkeypatch):

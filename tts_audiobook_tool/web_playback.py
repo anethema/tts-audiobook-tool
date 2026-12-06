@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from io import BytesIO
@@ -9,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -21,7 +21,9 @@ from tts_audiobook_tool.constants import APP_SAMPLE_RATE, PROJECT_SOUND_SEGMENTS
 from tts_audiobook_tool.constants_config import PROJECT_MAX_RETRIES_DEFAULT
 from tts_audiobook_tool.text_ops.range_string_util import RangeStringUtil
 from tts_audiobook_tool.web_console import capture_synthesis_console, relay_synthesis_console
-from tts_audiobook_tool.web_models import ModelRunError, ROOT, _RENDER_LOCK, _python_for, _stop, _write_json
+from tts_audiobook_tool.web_models import (
+    ModelRunError, ROOT, _RENDER_LOCK, _python_for, _stop, _worker_cancellation, _write_json,
+)
 from tts_audiobook_tool.web_remote_models import (
     REMOTE_MODEL_ID, RemoteTtsSelection, WebRemoteTtsError, remote_client_python, remote_worker_scope,
 )
@@ -136,7 +138,7 @@ def play_book(
                 _verify_worker_result(directory)
             finally:
                 if process.poll() is None:
-                    _stop(process)
+                    _stop(process, directory)
     finally:
         _RENDER_LOCK.release()
 
@@ -354,8 +356,8 @@ def _worker(directory: Path) -> None:
     from tts_audiobook_tool.web_render import RenderVoice, WebRenderError
     from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettingsError
 
-    cancel = Event()
-    signal.signal(signal.SIGTERM, lambda *_: cancel.set())
+    scopes = ExitStack()
+    cancel = scopes.enter_context(_worker_cancellation(directory))
     try:
         payload = json.loads((directory / "input.json").read_text(encoding="utf-8"))
         book = book_from_project_text_json_dict(payload["book"])
@@ -382,7 +384,10 @@ def _worker(directory: Path) -> None:
     else:
         _write_json(directory / "result.json", {})
     finally:
-        ModelWorker.shutdown()
+        try:
+            ModelWorker.shutdown()
+        finally:
+            scopes.close()
 
 
 if __name__ == "__main__":

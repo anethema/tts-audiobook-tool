@@ -82,14 +82,14 @@ def _process_aac_budget(cpu_budget: int) -> int:
     return workers if workers >= audio_writers.MIN_PROCESS_AAC_WORKERS else 0
 
 
-def _validate_sentence_gap_timings(
-    timed_phrases: list[TimedPhrase], transcript_words: list[dict],
+def _validate_sidecar_timings(
+    timed_phrases: list[TimedPhrase], transcript_words: Sequence[dict] = (),
 ) -> None:
-    """Validate sidecar fields consumed by gap extension, without rewriting timings."""
+    """Validate sidecar fields before they are used for audio or reader timing."""
     def check_time(value: object) -> None:
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value)):
-            raise ValueError("Sentence gap timings must be finite numbers")
+            raise ValueError("Sidecar timings must be finite numbers")
 
     for phrase in timed_phrases:
         if not isinstance(phrase.text, str):
@@ -1111,7 +1111,7 @@ class ConcatUtil:
             info = SegmentTranscriptUtil.load(sidecar_path)
             if isinstance(info, str):
                 raise ValueError(info)
-            _validate_sentence_gap_timings(info.timed_phrases, info.transcript_words)
+            _validate_sidecar_timings(info.timed_phrases, info.transcript_words)
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             L.w(f"Couldn't use sidecar for sentence gap extension: {sidecar_path}: {error}")
             return sound, []
@@ -1253,15 +1253,12 @@ def make_subdivided_timed_phrases(
     new_bookmark_indices: list[int] = []
     phrase_to_text_segment_start_indices: list[int] = []
     leaf_count = 0
+    bookmarked_groups = set(bookmark_indices)
 
     for i in range(0, len(timed_phrases)):
         phrase_to_text_segment_start_indices.append(leaf_count)
-
-        def add_to_new_bookmark_indices(debug_reason: str, debug_text: str) -> None:
-            if i in bookmark_indices:
-                new_bookmark_indices.append(leaf_count)
-                if False:
-                    print("added", leaf_count, "new len", len(new_bookmark_indices), debug_reason, debug_text)
+        if i in bookmarked_groups:
+            new_bookmark_indices.append(leaf_count)
 
         original_timed_phrase = timed_phrases[i]
         sound_path = sound_paths[i]
@@ -1269,16 +1266,11 @@ def make_subdivided_timed_phrases(
         if not sound_path:
             phrase_group = phrase_groups[i]
             if not phrase_group.phrases:
-                add_to_new_bookmark_indices("no-time-segment", original_timed_phrase.presentable_text)
                 new_timed_phrases.append(original_timed_phrase)
                 leaf_count += 1
                 continue
 
-            missing_phrases: list[TimedPhrase] = []
-            for phrase_index, phrase in enumerate(phrase_group.phrases):
-                if phrase_index == 0:
-                    add_to_new_bookmark_indices("first-missing-audio-phrase", phrase.presentable_text)
-                missing_phrases.append(TimedPhrase.make_using(phrase, 0.0, 0.0))
+            missing_phrases = [TimedPhrase.make_using(phrase, 0.0, 0.0) for phrase in phrase_group.phrases]
             new_timed_phrases.append(missing_phrases)
             leaf_count += len(missing_phrases)
             continue
@@ -1286,15 +1278,19 @@ def make_subdivided_timed_phrases(
         subdivided_items_json_path = get_segment_stt_info_path(sound_path)
         if not subdivided_items_json_path.exists():
             L.w(f"Missing segment timing/STT sidecar JSON: {subdivided_items_json_path}")
-            add_to_new_bookmark_indices("no-subdivided-json", original_timed_phrase.presentable_text)
             new_timed_phrases.append(original_timed_phrase)
             leaf_count += 1
             continue
 
         parse_result = SegmentTranscriptUtil.load_timed_phrases(subdivided_items_json_path)
+        if isinstance(parse_result, list):
+            try:
+                _validate_sidecar_timings(parse_result)
+            except (ValueError, OverflowError) as error:
+                L.w(f"Couldn't use timing sidecar {subdivided_items_json_path}: {error}")
+                parse_result = []
         if isinstance(parse_result, str) or not parse_result:
             # File/parse error or empty data; use original item.
-            add_to_new_bookmark_indices("parse-error", original_timed_phrase.presentable_text)
             new_timed_phrases.append(original_timed_phrase)
             leaf_count += 1
             continue
@@ -1319,26 +1315,18 @@ def make_subdivided_timed_phrases(
 
         updated_subdivisions: list[TimedPhrase] = []
         offset = original_timed_phrase.time_start
-        previous_mapped_time_end = 0.0
-        for subdivided_index, item in enumerate(subdivided_timed_phrases):
-            if subdivided_index == 0:
-                add_to_new_bookmark_indices("first-subdivision", item.presentable_text)
-                time_start = offset
-            else:
-                time_start = offset + previous_mapped_time_end
-            time_end = offset + map_segment_time(item.time_end)
-            # map_time() is monotonic, but a word inside a removed gap clamps
-            # onto the previous leaf, so keep the leaves non-decreasing anyway.
-            time_end = max(time_end, time_start)
-            previous_mapped_time_end = time_end - offset
-            updated_subdivisions.append(
-                TimedPhrase(item.text, time_start, time_end, fmt=leaf_fmts[subdivided_index])
-            )
+        group_end = offset + sound_durations[i]
+        time_start = offset
+        for item, fmt in zip(subdivided_timed_phrases, leaf_fmts, strict=True):
+            # Saved timings can extend beyond the rendered duration after audio edits.
+            time_end = min(group_end, max(time_start, offset + map_segment_time(item.time_end)))
+            updated_subdivisions.append(TimedPhrase(item.text, time_start, time_end, fmt=fmt))
+            time_start = time_end
 
         # Set the last item's time_end using the duration of the source audio clip
         # rather than the transcription end word timestamp. This prevents
         # discontinuities in segment selectedness across boundaries.
-        updated_subdivisions[-1].time_end = sound_durations[i] + offset
+        updated_subdivisions[-1].time_end = group_end
         new_timed_phrases.append(updated_subdivisions)
         leaf_count += len(updated_subdivisions)
 

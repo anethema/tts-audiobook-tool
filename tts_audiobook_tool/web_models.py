@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from functools import lru_cache
 import json
@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING
 
 from tts_audiobook_tool.constants_config import PROJECT_MAX_RETRIES_DEFAULT
@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 _RENDER_LOCK = Lock()
+_WINDOWS = os.name == "nt"
+_CANCEL_REQUEST = "cancel.request"
+_STOP_GRACE_SECONDS = 8
 
 
 class ModelRunError(ValueError):
@@ -147,20 +150,73 @@ def render_model_book(
     )
 
 
-def _stop(proc: subprocess.Popen) -> None:
-    if proc.poll() is None:
-        proc.terminate()
+def _stop(proc: subprocess.Popen, directory: Path) -> None:
+    if proc.poll() is not None:
+        return
+    if _WINDOWS:
+        # TerminateProcess bypasses the child's signal handlers and worker cleanup.
+        try:
+            (directory / _CANCEL_REQUEST).touch()
+            proc.wait(timeout=_STOP_GRACE_SECONDS)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            _kill_windows_worker_tree(proc)
+        return
+
+    proc.terminate()
     try:
-        proc.wait(timeout=8)
+        proc.wait(timeout=_STOP_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
-        if os.name == "posix":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            proc.kill()
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
+
+
+def _kill_windows_worker_tree(proc: subprocess.Popen) -> None:
+    import psutil
+
+    if proc.poll() is not None:
+        return
+    descendants = []
+    with suppress(psutil.Error):
+        descendants = psutil.Process(proc.pid).children(recursive=True)
+    # Capture descendants before killing their parent, which may detach them.
+    with suppress(OSError):
+        proc.kill()
+    for child in descendants:
+        with suppress(psutil.Error):
+            child.kill()
+    with suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=2)
+    with suppress(psutil.Error):
+        psutil.wait_procs(descendants, timeout=2)
+
+
+@contextmanager
+def _worker_cancellation(directory: Path) -> Iterator[Event]:
+    cancelled = Event()
+    signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
+    if not _WINDOWS:
+        yield cancelled
+        return
+
+    request = directory / _CANCEL_REQUEST
+    finished = Event()
+
+    def watch() -> None:
+        while not finished.is_set():
+            if request.is_file():
+                cancelled.set()
+                return
+            finished.wait(0.1)
+
+    watcher = Thread(target=watch, name="render-cancellation", daemon=True)
+    watcher.start()
+    try:
+        yield cancelled
+    finally:
+        finished.set()
+        watcher.join(timeout=1)
 
 
 def _run(
@@ -203,6 +259,10 @@ def _run(
                 update = BookRenderTelemetry(**json.loads(progress_path.read_text(encoding="utf-8")))
             except FileNotFoundError:
                 return
+            except PermissionError as error:
+                if not _is_progress_sharing_error(error):
+                    raise
+                return
             if update == previous:
                 return
             if on_progress is not None and (
@@ -244,13 +304,17 @@ def _run(
             return str(output)
         finally:
             if proc.poll() is None:
-                _stop(proc)
+                _stop(proc, work)
 
 
 def _write_json(path: Path, data) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data), encoding="utf-8")
     temporary.replace(path)
+
+
+def _is_progress_sharing_error(error: PermissionError) -> bool:
+    return getattr(error, "winerror", None) in (5, 32, 33)
 
 
 def _worker(directory: Path) -> None:
@@ -265,9 +329,8 @@ def _worker(directory: Path) -> None:
     from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettings, WebRuntimeSettingsError
 
     payload = json.loads((directory / "input.json").read_text(encoding="utf-8"))
-    cancelled = Event()
-    signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
     scopes = ExitStack()
+    cancelled = scopes.enter_context(_worker_cancellation(directory))
     remote_options = {}
     try:
         if payload["action"] == "transcribe":
@@ -315,7 +378,18 @@ def _worker(directory: Path) -> None:
                     snapshot.pop("eta_seconds", None)
                 if not payload.get("include_progress_assembly"):
                     snapshot.pop("assembling", None)
-                _write_json(directory / "progress.json", snapshot)
+                # Windows can deny atomic replacement while the parent is reading.
+                # Telemetry is a snapshot, so a busy reader must not abort synthesis.
+                for _ in range(3):
+                    try:
+                        _write_json(directory / "progress.json", snapshot)
+                    except PermissionError as error:
+                        if not _is_progress_sharing_error(error):
+                            raise
+                        if cancelled.wait(0.01):
+                            return
+                    else:
+                        return
 
             voices = {name: RenderVoice(**voice) for name, voice in payload["voices"].items()}
             output = render_book(

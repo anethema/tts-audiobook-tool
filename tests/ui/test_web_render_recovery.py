@@ -1,5 +1,7 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -44,6 +46,37 @@ def _save_take(state, index, staging_dir="") -> Path:
     )
     assert not error
     return Path(filename)
+
+
+def test_rescan_reuses_only_unchanged_takes_and_can_be_cancelled(monkeypatch, tmp_path):
+    paths = [tmp_path / name for name in ("first.m4a", "second.m4a")]
+    for path in paths:
+        path.write_bytes(b"complete")
+    project = SimpleNamespace(
+        sound_segments_path=tmp_path,
+        sound_segments=SimpleNamespace(
+            get_best_file_for=lambda index: paths[index].name if paths[index].exists() else "",
+            delete_sound_segment_and_sidecars=lambda path: path.unlink(),
+        ),
+    )
+    checked = []
+    cancelled = Event()
+
+    def inspect(path):
+        checked.append(path)
+        return path.read_bytes() == b"complete"
+
+    monkeypatch.setattr(web_render, "_has_complete_audio", inspect)
+    verified = {}
+    assert web_render._missing_segments(project, range(2), verified, cancelled) == set()
+    paths[1].write_bytes(b"incomplete")
+    assert web_render._missing_segments(project, range(2), verified, cancelled) == {1}
+    assert checked == [*paths, paths[1]]
+    assert not paths[1].exists()
+
+    cancelled.set()
+    with pytest.raises(web_render.WebRenderError, match="Rendering stopped"):
+        web_render._missing_segments(project, range(2), verified, cancelled)
 
 
 @pytest.mark.parametrize(("batch_size", "resume_batch_size"), [(8, 8), (54, 16)])
@@ -189,6 +222,36 @@ def test_regeneration_resumes_complete_staged_takes_and_keeps_the_old_takes_unti
     assert staging_dir and not Path(staging_dir).exists()
     published = sorted(path for path in old_takes[0].parent.glob("*.m4a") if " [take " in path.stem)
     assert [path.name[:7] for path in published] == ["[00002]", "[00003]"]
+
+
+def test_regeneration_keeps_previous_export_when_rollback_cannot_replace_it(monkeypatch, tmp_path):
+    output = tmp_path / "audiobook.abr.m4b"
+    output.write_bytes(b"previous audiobook")
+    segments = tmp_path / "segments"
+    segments.mkdir()
+    invalidated = []
+    project = SimpleNamespace(
+        sound_segments_path=segments,
+        sound_segments=SimpleNamespace(force_invalidate=lambda: invalidated.append(True)),
+    )
+    original_replace = Path.replace
+
+    def fail_publication_and_restore(source, destination):
+        if source.suffix == ".m4a" or destination == output:
+            raise PermissionError("locked file")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_publication_and_restore)
+    with TemporaryDirectory(dir=tmp_path) as staging:
+        take = Path(staging) / "new.m4a"
+        take.write_bytes(b"new take")
+        monkeypatch.setattr(web_render, "_best_staged_takes", lambda *_: {0: take})
+        with pytest.raises(web_render.WebRenderError, match="previous export is preserved"):
+            web_render._publish_regenerated_takes(project, staging, {0}, output)
+
+    assert invalidated == [True]
+    backup, = tmp_path.glob(".audiobook.abr.m4b.*.previous")
+    assert backup.read_bytes() == b"previous audiobook"
 
 
 @pytest.mark.parametrize(("terminal", "cancel", "error"), [

@@ -140,7 +140,7 @@ class TestWebPlayback(unittest.TestCase):
                 cancel.set()
                 with self.assertRaisesRegex(web_playback.WebPlaybackError, "stopped"):
                     next(chunks)
-            stop.assert_called_once_with(process)
+            stop.assert_called_once_with(process, temporary[0])
             self.assertFalse(temporary[0].exists())
 
     def test_playback_switches_select_the_matching_performance_and_character_take(self):
@@ -173,7 +173,7 @@ class TestWebPlayback(unittest.TestCase):
                 patch.object(web_render.ModelWorker, "shutdown"),
                 patch.object(web_playback, "_python_for", return_value="/test/python"),
                 patch.object(web_playback.subprocess, "Popen", side_effect=spawn),
-                patch.object(web_playback.signal, "signal"),
+                patch("signal.signal"),
             ):
                 for use_cues, use_design, amplitude in variants:
                     book, references = web_render._cast_book(
@@ -247,7 +247,7 @@ class TestWebPlayback(unittest.TestCase):
                 patch.object(web_playback, "remote_client_python", return_value=executable),
                 patch.object(web_playback, "_python_for", side_effect=AssertionError("Local worker requested")),
                 patch.object(web_playback.subprocess, "Popen", side_effect=spawn),
-                patch.object(web_playback.signal, "signal"),
+                patch("signal.signal"),
                 patch.object(RemoteTtsDiscovery, "refresh", side_effect=discover),
                 patch.object(Tts, "init_local_model_type"), patch.object(Tts, "is_remote_mode", return_value=True),
                 patch.object(web_render.ModelWorker, "shutdown"),

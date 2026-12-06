@@ -189,6 +189,25 @@ def test_subdivided_metadata_keeps_parse_failure_as_flat_segment() -> None:
     assert group_start_indices == [0]
 
 
+@pytest.mark.parametrize("end", ["invalid", float("nan"), 4.0])
+def test_subdivided_metadata_keeps_bad_sidecar_timings_within_the_clip(tmp_path, end) -> None:
+    group = PhraseGroup([Phrase("First, ", Reason.PHRASE), Phrase("second.", Reason.SENTENCE)])
+    original = TimedPhrase(group.text, 5.0, 7.0)
+    path = tmp_path / "generated.m4a"
+    path.with_suffix(".json").write_text(json.dumps([
+        {"text": "First, ", "time_start": 0.0, "time_end": end},
+        {"text": "second.", "time_start": 1.0, "time_end": 5.0},
+    ]), encoding="utf-8")
+
+    segments, bookmarks, starts = make_subdivided_timed_phrases([original], [group], [str(path)], [2.0], [0])
+
+    if end == 4.0:
+        assert [(leaf.time_start, leaf.time_end) for leaf in segments[0]] == [(5.0, 7.0), (7.0, 7.0)]
+    else:
+        assert segments == [original]
+    assert bookmarks == starts == [0]
+
+
 @pytest.mark.parametrize("reason", [Reason.SPACE_BREAK, Reason.SECTION_BREAK])
 def test_concatenate_does_not_append_break_effect_to_final_segment(reason: Reason) -> None:
     sound = Sound(np.zeros(48000, dtype=np.float32), 48000)

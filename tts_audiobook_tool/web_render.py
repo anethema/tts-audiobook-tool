@@ -805,14 +805,40 @@ def _checkpoint_id(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _missing_segments(project: Project, indices: Collection[int]) -> set[int]:
+_TakeRevision = tuple[int, int, int, int, int]
+
+
+def _take_revision(path: Path) -> _TakeRevision | None:
+    try:
+        stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _missing_segments(
+    project: Project, indices: Collection[int],
+    verified: dict[Path, _TakeRevision] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> set[int]:
     """Scan requested takes, discarding files left incomplete by an interrupted write."""
+    if verified is None:
+        verified = {}
+    directory = Path(project.sound_segments_path)
     missing = set()
     for index in indices:
+        _check_cancelled(cancel_event)
         while file_name := project.sound_segments.get_best_file_for(index):
-            path = Path(project.sound_segments_path) / file_name
-            if _has_complete_audio(path):
+            _check_cancelled(cancel_event)
+            path = directory / file_name
+            revision = _take_revision(path)
+            # A resume validates some lines again after the worker quiesces.
+            # Reuse positive results only while the underlying file is unchanged.
+            if revision is not None and (verified.get(path) == revision or _has_complete_audio(path)):
+                verified[path] = revision
                 break
+            if _take_revision(path) != revision:
+                continue
             L.w(f"Discarding unreadable segment {file_name} for resumed generation")
             project.sound_segments.delete_sound_segment_and_sidecars(path)
             if path.exists():
@@ -981,6 +1007,7 @@ def _render_book_checkpoint(
         voice_indices = {book.phrase_groups[index].voice_index or 0 for index in selected}
         checked_voices = ", ".join(voice_labels[index] for index in sorted(voice_indices))
         on_console(f"Checking voice references for the selected lines ({checked_voices}).\n")
+    verified: dict[Path, _TakeRevision] = {}
     with _project_state(
         work, language_code, references, book, model=model, model_options=model_options, validate_audio=validate_audio,
         word_substitutions=word_substitutions, generation_indices=selected, strictness=strictness,
@@ -988,7 +1015,7 @@ def _render_book_checkpoint(
         remote_selection=remote_selection,
         voice_labels=voice_labels, on_console=on_console,
     ) as state:
-        remaining = selected if regenerate else _missing_segments(state.project, selected)
+        remaining = selected if regenerate else _missing_segments(state.project, selected, verified, cancel_event)
         if on_console is not None:
             on_console(f"Selected segments include {total - len(remaining)} reused and {len(remaining)} to render.\n")
         report_progress(total - len(remaining))
@@ -1057,7 +1084,7 @@ def _render_book_checkpoint(
                             outstanding = remaining - _best_staged_takes(state.project, staging_dir, remaining).keys()
                         else:
                             state.project.sound_segments.force_invalidate()
-                            outstanding = _missing_segments(state.project, remaining)
+                            outstanding = _missing_segments(state.project, remaining, verified, cancel_event)
                         if len(outstanding) < len(remaining):
                             retries_without_progress = 0
                         remaining = outstanding
@@ -1115,7 +1142,7 @@ def _render_book_checkpoint(
                     # The model worker owns a separate index. Its final write may
                     # reach disk before the host receives its filesystem event.
                     state.project.sound_segments.force_invalidate()
-                if missing := _missing_segments(state.project, selected):
+                if missing := _missing_segments(state.project, selected, verified, cancel_event):
                     raise WebRenderError(
                         f"The model did not produce audio for {len(missing)} of {total} text segments."
                     )
@@ -1128,7 +1155,9 @@ def _render_book_checkpoint(
             if on_console is not None:
                 on_console("Automatic export is off.\n")
             return None
-        if unrendered := _missing_segments(state.project, set(range(len(book.phrase_groups))) - selected):
+        if unrendered := _missing_segments(
+            state.project, set(range(len(book.phrase_groups))) - selected, verified, cancel_event,
+        ):
             if on_console is not None:
                 on_console(f"Automatic export pending. {len(unrendered)} segments elsewhere in the book need audio.\n")
             return None
@@ -1197,13 +1226,15 @@ def _publish_regenerated_takes(project: Project, staging_dir: str, selected: set
         raise WebRenderError(f"The model did not produce new audio for {missing} of {len(selected)} text segments.")
 
     segments_dir = Path(project.sound_segments_path)
-    previous_output = Path(staging_dir) / "previous.abr.m4b"
+    # Recovery must outlive the disposable staging directory if restoration fails.
+    previous_output = output.with_name(f".{output.name}.{uuid4().hex}.previous")
+    backed_up = False
     published = []
     try:
-        # Remove the stale export before a new take can become visible. Keep it
-        # in the staging directory until publication succeeds.
+        # Remove the stale export before a new take can become visible.
         if output.is_file():
             output.replace(previous_output)
+            backed_up = True
         for path in best.values():
             while True:
                 destination = segments_dir / f"{path.stem} [take {uuid4().hex[:12]}]{path.suffix}"
@@ -1219,15 +1250,27 @@ def _publish_regenerated_takes(project: Project, staging_dir: str, selected: set
             project.sound_segments.record_published_segment(destination, prune=False)
     except OSError as error:
         L.w(str(error))
-        try:
-            for path in reversed(published):
+        for path in reversed(published):
+            try:
                 path.unlink(missing_ok=True)
-            if previous_output.is_file():
-                previous_output.replace(output)
-        except OSError as rollback_error:
-            L.w(str(rollback_error))
+            except OSError as rollback_error:
+                L.w(str(rollback_error))
         project.sound_segments.force_invalidate()
+        if backed_up:
+            try:
+                previous_output.replace(output)
+            except OSError as rollback_error:
+                L.w(str(rollback_error))
+                raise WebRenderError(
+                    f"The new audio takes could not be saved. The previous export is preserved at {previous_output}."
+                ) from error
         raise WebRenderError("The new audio takes could not be saved.") from error
+    else:
+        if backed_up:
+            try:
+                previous_output.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                L.w(str(cleanup_error))
 
 
 def _export_stamp(audio: Path, bitrate: str, reason_pauses: str) -> dict[str, str | int]:
