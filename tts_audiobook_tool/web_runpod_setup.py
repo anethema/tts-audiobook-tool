@@ -14,7 +14,7 @@ import requests
 
 from tts_audiobook_tool.app_support.JsonSaveUtil import JsonArtifactType, JsonSaveUtil
 from tts_audiobook_tool.constants import APP_USER_SUBDIR
-from tts_audiobook_tool.runpod_deployment import matches_worker_release, worker_template
+from tts_audiobook_tool.runpod_deployment import matches_legacy_worker_release, matches_worker_release, worker_template
 from tts_audiobook_tool.web_runpod_client import RunpodError, validate_endpoint_id
 
 
@@ -295,14 +295,15 @@ def _select_endpoint(client: _Control, endpoints: list[dict], pool: str, exclude
         github_build = isinstance(image, str) and image.startswith(_BUILD_REGISTRY)
         possible_audiobook_build = github_build and _GITHUB_REPOSITORY in image
         reserved_name = endpoint.get("name") == _ENDPOINT
+        repair_worker = reserved_name and not current_worker and matches_legacy_worker_release(endpoint)
         if not (endpoint_id or current_worker or github_build or reserved_name or not image):
             continue
         candidate_id = validate_endpoint_id(endpoint.get("id"))
-        github_state = None if current_worker else _github_worker_state(client, candidate_id, endpoint)
+        github_state = None if current_worker or repair_worker else _github_worker_state(client, candidate_id, endpoint)
         if github_state == "building":
             conflicts.append(f"Runpod is building audiobook endpoint {candidate_id}. Wait for its build to complete, then run setup again.")
             continue
-        if not current_worker and github_state != "ready":
+        if not (current_worker or repair_worker or github_state == "ready"):
             if endpoint_id or reserved_name or possible_audiobook_build:
                 conflicts.append(
                     "Runpod setup could not verify the audiobook worker on the existing endpoint. "
@@ -328,9 +329,11 @@ def _select_endpoint(client: _Control, endpoints: list[dict], pool: str, exclude
         if isinstance(env, dict) and env.get("RUNPOD_VOLUME_PATH", "/runpod-volume") != "/runpod-volume":
             conflicts.append("The existing audiobook endpoint must use its Network Volume at /runpod-volume.")
             continue
-        managed = (reserved_name and current_worker and isinstance(env, dict)
-                   and env.get("AUDIOBOOK_WORKER_RELEASE") == worker_template(_ENDPOINT)["env"]["AUDIOBOOK_WORKER_RELEASE"])
-        candidates.append((candidate_id, endpoint, volume_id, managed))
+        managed = repair_worker or (
+            reserved_name and current_worker and isinstance(env, dict)
+            and env.get("AUDIOBOOK_WORKER_RELEASE") == worker_template(_ENDPOINT)["env"]["AUDIOBOOK_WORKER_RELEASE"]
+        )
+        candidates.append((candidate_id, endpoint, volume_id, managed, repair_worker))
     if len(candidates) > 1:
         raise RunpodError("Runpod has multiple audiobook endpoints. Enter the Endpoint ID you want to use.")
     if not candidates and conflicts:
@@ -354,7 +357,7 @@ def _select_volume(volumes: list[dict], existing_volume: str) -> dict | None:
 
 
 def _reuse_endpoint(client: _Control, journal: _CreateJournal, selected, existing_volume: str, max_workers: int):
-    endpoint_id, endpoint, volume_id, managed = selected
+    endpoint_id, endpoint, volume_id, managed, repair_worker = selected
     volume = client.request("GET", f"network-volumes/{volume_id}", scope="volumes:read", allow_missing=True)
     if not volume or volume.get("id") != volume_id or volume.get("type") not in _REGIONAL_TIERS:
         raise RunpodError("Runpod setup could not verify the endpoint's regional Network Volume.")
@@ -376,16 +379,32 @@ def _reuse_endpoint(client: _Control, journal: _CreateJournal, selected, existin
     elif volume_entry:
         pending += " An earlier volume creation remains unconfirmed. Check Storage for it in the Runpod console."
     limit = endpoint["workers"]["max"]
-    if managed and max_workers > limit:
+    connection = f"Connected to Runpod endpoint {endpoint_id}"
+    if repair_worker:
+        template = worker_template(_ENDPOINT)
+        release = template["env"]["AUDIOBOOK_WORKER_RELEASE"]
+        updated = client.request(
+            "PATCH", f"serverless/{endpoint_id}", scope="serverless:write",
+            body={
+                "entrypoint": template["entrypoint"], "cmd": template["cmd"],
+                "env": {**endpoint["env"], "AUDIOBOOK_WORKER_RELEASE": release},
+            },
+        )
+        updated_env = updated.get("env")
+        if (updated.get("id") != endpoint_id or not matches_worker_release(updated)
+                or not isinstance(updated_env, dict) or updated_env.get("AUDIOBOOK_WORKER_RELEASE") != release):
+            raise RunpodError("Runpod could not confirm the worker update. Check the endpoint in the Runpod console.")
+        connection = f"Repaired the audiobook worker on Runpod endpoint {endpoint_id}"
+    elif managed and max_workers > limit:
         updated = client.request(
             "PATCH", f"serverless/{endpoint_id}", scope="serverless:write", body={"workers": {"max": max_workers}},
         )
         if _object(updated.get("workers")).get("max") != max_workers:
             raise RunpodError("Runpod could not confirm the new worker limit. Check the endpoint in the Runpod console.")
-        return endpoint_id, f"Connected to Runpod endpoint {endpoint_id}. Max workers is now {max_workers}.{pending}"
+        return endpoint_id, f"{connection}. Max workers is now {max_workers}.{pending}"
     if limit == 0:
-        return endpoint_id, f"Connected to Runpod endpoint {endpoint_id}. Raise Max workers in the Runpod console to run jobs.{pending}"
-    return endpoint_id, f"Connected to Runpod endpoint {endpoint_id} using its existing volume and Max workers of {limit}.{pending}"
+        return endpoint_id, f"{connection}. Raise Max workers in the Runpod console to run jobs.{pending}"
+    return endpoint_id, f"{connection} using its existing volume and Max workers of {limit}.{pending}"
 
 
 def _provision(client: _Control, journal: _CreateJournal, *, endpoint_id: str, max_workers: int, existing_volume: str):

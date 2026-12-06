@@ -85,8 +85,7 @@ def _native_audio(directory: Path, *, prepare: bool = False) -> None:
 
     packages = sorted(map(str, bundles.glob("*.deb")))
     if packages:
-        subprocess.run([*apt, "install", "-y", "--no-download", "--no-install-recommends", *packages],
-                       check=True, timeout=60)
+        subprocess.run(["dpkg", "--install", *packages], check=True, timeout=60)
     if not _native_audio_ready():
         raise RuntimeError("The worker could not load SoX and PortAudio from its native audio packages.")
 

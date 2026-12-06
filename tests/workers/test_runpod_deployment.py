@@ -34,9 +34,12 @@ def test_worker_source_checksum_covers_extracted_files(monkeypatch, tmp_path):
 
 
 def test_warm_worker_installs_native_packages_without_downloading(monkeypatch, tmp_path):
-    bundle = tmp_path / "ubuntu-packages" / "libportaudio2.deb"
-    bundle.parent.mkdir()
-    bundle.touch()
+    bundles = tmp_path / "ubuntu-packages"
+    bundles.mkdir()
+    sox = bundles / "sox.deb"
+    portaudio = bundles / "libportaudio2.deb"
+    sox.touch()
+    portaudio.touch()
     readiness = iter((False, True))
     monkeypatch.setattr(runpod_bootstrap, "_native_audio_ready", lambda: next(readiness))
     commands = []
@@ -44,9 +47,34 @@ def test_warm_worker_installs_native_packages_without_downloading(monkeypatch, t
 
     runpod_bootstrap._native_audio(tmp_path)
 
-    assert len(commands) == 1
-    assert commands[0][0] == "apt-get"
-    assert commands[0][-5:] == ["install", "-y", "--no-download", "--no-install-recommends", str(bundle)]
+    assert commands == [["dpkg", "--install", str(portaudio), str(sox)]]
+
+
+def test_cold_worker_caches_native_packages_then_installs_offline(monkeypatch, tmp_path):
+    readiness = iter((False, True))
+    monkeypatch.setattr(runpod_bootstrap, "_native_audio_ready", lambda: next(readiness))
+    commands = []
+    packages = {"sox.deb": b"sox", "libportaudio2.deb": b"portaudio"}
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if "--download-only" in command:
+            archive_option = next(option for option in command if option.startswith("Dir::Cache::archives="))
+            downloads = Path(archive_option.split("=", 1)[1])
+            for name, content in packages.items():
+                (downloads / name).write_bytes(content)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    runpod_bootstrap._native_audio(tmp_path, prepare=True)
+
+    bundles = tmp_path / "ubuntu-packages"
+    update, download, install = commands
+    assert update[0] == download[0] == "apt-get"
+    assert update[-2:] == ["update", "-qq"]
+    assert download[-3:] == ["--download-only", "sox", "libportaudio2"]
+    assert {path.name: path.read_bytes() for path in bundles.iterdir()} == packages
+    assert install == ["dpkg", "--install", *(str(bundles / name) for name in sorted(packages))]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="The Runpod worker runs on Linux")

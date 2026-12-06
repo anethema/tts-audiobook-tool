@@ -18,6 +18,8 @@ _ENTRYPOINT = (
     "/usr/bin/python3.12", "-I", "-u", "-c",
     "import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))",
 )
+_LEGACY_NATIVE_RELEASE = "a9f883a9de726fcb9287ee4c115bf67ad867aea370e5516f02f97cf14f0018c6"
+_MAX_LEGACY_BOOTSTRAP_BYTES = 8192
 
 
 @cache
@@ -48,16 +50,52 @@ def worker_template(name: str) -> dict[str, Any]:
     }
 
 
+def _endpoint_command(endpoint: dict[str, Any]) -> tuple[list[str], list[str]] | None:
+    command = {key: endpoint[key] for key in ("entrypoint", "cmd") if key in endpoint}
+    if "args" in endpoint:
+        try:
+            stored = json.loads(endpoint["args"])
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(stored, dict) or any(stored.get(key) != value for key, value in command.items()):
+            return None
+        command = stored
+    entrypoint, cmd = command.get("entrypoint"), command.get("cmd")
+    if isinstance(entrypoint, list) and isinstance(cmd, list):
+        return entrypoint, cmd
+    return None
+
+
 def matches_worker_release(endpoint: dict[str, Any]) -> bool:
     """Determine whether the endpoint runs the currently supported worker release."""
-    if endpoint.get("image") != _IMAGE:
+    return (endpoint.get("image") == _IMAGE
+            and _endpoint_command(endpoint) == (list(_ENTRYPOINT), list(_worker_command())))
+
+
+def matches_legacy_worker_release(endpoint: dict[str, Any]) -> bool:
+    """Identify the original native installer by its image, command and release fingerprint."""
+    image = endpoint.get("image")
+    env = endpoint.get("env")
+    if image != _IMAGE or not isinstance(env, dict) or env.get("AUDIOBOOK_WORKER_RELEASE") != _LEGACY_NATIVE_RELEASE:
         return False
-    if "entrypoint" in endpoint and "cmd" in endpoint:
-        command = endpoint
-    else:
-        try:
-            command = json.loads(endpoint.get("args", ""))
-        except (TypeError, ValueError):
-            return False
-    return (isinstance(command, dict) and command.get("entrypoint") == list(_ENTRYPOINT)
-            and command.get("cmd") == list(_worker_command()))
+    if not all(isinstance(key, str) and isinstance(value, str) for key, value in env.items()):
+        return False
+    command = _endpoint_command(endpoint)
+    if command is None:
+        return False
+    entrypoint, cmd = command
+    if entrypoint != list(_ENTRYPOINT) or len(cmd) != 4 or not all(isinstance(arg, str) for arg in cmd):
+        return False
+    encoded, commit, source_hash, release = cmd
+    if (commit != _SOURCE_COMMIT or source_hash != _SOURCE_HASH or release != _LEGACY_NATIVE_RELEASE
+            or len(encoded) > 2 * _MAX_LEGACY_BOOTSTRAP_BYTES):
+        return False
+    try:
+        decoder = zlib.decompressobj()
+        source = decoder.decompress(base64.b64decode(encoded, validate=True), _MAX_LEGACY_BOOTSTRAP_BYTES)
+    except (ValueError, zlib.error):
+        return False
+    if not decoder.eof or decoder.unused_data:
+        return False
+    fingerprint = sha256(b"\0".join((image.encode(), commit.encode(), source_hash.encode(), source)))
+    return fingerprint.hexdigest() == _LEGACY_NATIVE_RELEASE

@@ -51,6 +51,7 @@ Estimate compute cost by multiplying billable seconds by the GPU's per-second ra
 
 ### Failed or interrupted runs
 
+- If worker logs show that the audio packages downloaded and then `apt-get install --no-download` exited with code 100, start the updated app and click **Set up Runpod** with the existing endpoint ID. Setup replaces the affected worker startup command on the same endpoint. If the app already reported a staging timeout, use **Resume saved Runpod render** after the repaired worker starts.
 - If a worker failed or a connection dropped, check the endpoint queue and worker logs, then choose **Resume saved Runpod render**. The app collects the checkpoints it can recover and retries incomplete work using the saved render settings. If a submission is awaiting a receipt, check the queue and reconnect after the worker starts so the app can find the original submission.
 - If Runpod reduced **Max workers** to zero after days of endpoint inactivity, click **Set up Runpod** to reactivate an app-managed endpoint. For a manually deployed endpoint, raise its limit to at least one in Runpod. Collection needs a worker to read the volume. [Endpoint settings](https://docs.runpod.io/serverless/endpoints/endpoint-configurations).
 - Use **Stop generation** while the app is following the render, or **Cancel saved Runpod render** after reconnecting. If Runpod cannot confirm cancellation, check the endpoint queue and retry the cancellation. Collected local takes remain available for review.

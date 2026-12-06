@@ -1,15 +1,18 @@
 """Exercise the Runpod management API contract without contacting Runpod."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from hashlib import sha256
 import json
 from threading import Event
 from types import SimpleNamespace
 from urllib.parse import unquote
+import zlib
 
 import pytest
 import requests
 
-from tts_audiobook_tool import web_runpod_setup as setup
+from tts_audiobook_tool import runpod_deployment, web_runpod_setup as setup
 from tts_audiobook_tool.runpod_deployment import worker_template
 from tts_audiobook_tool.web_runpod_client import RunpodError
 
@@ -124,8 +127,14 @@ class FakeRunpod:
             self.endpoints[ENDPOINT_ID] = {**body, "id": ENDPOINT_ID}
             return FakeResponse(self.endpoints[ENDPOINT_ID], 201)
         if method == "PATCH" and path == f"serverless/{ENDPOINT_ID}":
-            self.endpoints[ENDPOINT_ID]["workers"].update(body["workers"])
-            return FakeResponse(self.endpoints[ENDPOINT_ID])
+            endpoint = self.endpoints[ENDPOINT_ID]
+            if "workers" in body:
+                endpoint["workers"].update(body["workers"])
+            else:
+                assert body.keys() == {"entrypoint", "cmd", "env"}
+                command = {key: body[key] for key in ("entrypoint", "cmd")}
+                endpoint.update(command, args=json.dumps(command), env=body["env"])
+            return FakeResponse(endpoint)
         raise AssertionError(f"Unexpected Runpod call {method} {path}")
 
 
@@ -135,6 +144,29 @@ def runpod(monkeypatch, tmp_path):
     monkeypatch.setattr(setup.requests, "Session", provider.session)
     monkeypatch.setattr(setup, "_setup_root", lambda: tmp_path)
     return provider
+
+
+@pytest.fixture
+def legacy_endpoint(runpod, monkeypatch):
+    template = worker_template(setup._ENDPOINT)
+    source = b"# Previous worker bootstrap"
+    _, commit, source_hash, _ = template["cmd"]
+    manifest = b"\0".join((template["image"].encode(), commit.encode(), source_hash.encode(), source))
+    release = sha256(manifest).hexdigest()
+    monkeypatch.setattr(runpod_deployment, "_LEGACY_NATIVE_RELEASE", release)
+    command = {
+        "entrypoint": template["entrypoint"],
+        "cmd": [base64.b64encode(zlib.compress(source)).decode(), commit, source_hash, release],
+    }
+    endpoint = {
+        **_manual_endpoint(), **template, **command, "args": json.dumps(command),
+        "env": {**template["env"], "AUDIOBOOK_WORKER_RELEASE": release, "CUSTOM_CACHE": "/data/cache"},
+        "workers": {"min": 0, "max": 2, "idleTimeout": 30, "initTimeout": 1200},
+        "disk": 45, "scaling": {"type": "QUEUE_DELAY", "queueDelay": 10},
+    }
+    runpod.endpoints[ENDPOINT_ID] = endpoint
+    runpod.volumes[VOLUME_ID] = _volume()
+    return endpoint
 
 
 def test_setup_creates_and_reuses_scale_to_zero_endpoint(runpod):
@@ -161,6 +193,46 @@ def test_setup_creates_and_reuses_scale_to_zero_endpoint(runpod):
     endpoint["args"] = json.dumps({field: endpoint.pop(field) for field in ("entrypoint", "cmd")})
     assert setup.setup_runpod(KEY, max_workers=10)[0] == ENDPOINT_ID
     assert runpod.writes[-1] == ("PATCH", f"serverless/{ENDPOINT_ID}", {"workers": {"max": 10}})
+
+
+@pytest.mark.parametrize("representation", ["args", "arrays", "both"])
+def test_setup_repairs_verified_legacy_endpoint_in_place(runpod, legacy_endpoint, representation):
+    if representation == "args":
+        del legacy_endpoint["entrypoint"], legacy_endpoint["cmd"]
+    elif representation == "arrays":
+        del legacy_endpoint["args"]
+    original = deepcopy(legacy_endpoint)
+    volume = deepcopy(runpod.volumes[VOLUME_ID])
+
+    endpoint_id, message = setup.setup_runpod(KEY, max_workers=10)
+
+    assert endpoint_id == ENDPOINT_ID and "Repaired the audiobook worker" in message
+    template = worker_template(setup._ENDPOINT)
+    expected_env = {**original["env"], "AUDIOBOOK_WORKER_RELEASE": template["env"]["AUDIOBOOK_WORKER_RELEASE"]}
+    assert runpod.writes == [("PATCH", f"serverless/{ENDPOINT_ID}", {
+        "entrypoint": template["entrypoint"], "cmd": template["cmd"], "env": expected_env,
+    })]
+    for field in original.keys() - {"entrypoint", "cmd", "args", "env"}:
+        assert legacy_endpoint[field] == original[field]
+    assert runpod.volumes[VOLUME_ID] == volume
+
+    assert setup.setup_runpod(KEY, endpoint_id=ENDPOINT_ID)[0] == ENDPOINT_ID
+    assert len(runpod.writes) == 1
+
+
+@pytest.mark.parametrize("modified", ["image", "name", "entrypoint", "cmd", "args", "release"])
+def test_setup_refuses_to_repair_unverified_legacy_endpoint(runpod, legacy_endpoint, modified):
+    if modified == "release":
+        legacy_endpoint["env"]["AUDIOBOOK_WORKER_RELEASE"] = "unrecognized"
+    elif modified == "cmd":
+        legacy_endpoint["cmd"][0] = base64.b64encode(zlib.compress(b"# Different bootstrap")).decode()
+        legacy_endpoint["args"] = json.dumps({key: legacy_endpoint[key] for key in ("entrypoint", "cmd")})
+    else:
+        legacy_endpoint[modified] = "unverified"
+
+    with pytest.raises(RunpodError, match="could not verify the audiobook worker"):
+        setup.setup_runpod(KEY, endpoint_id=ENDPOINT_ID)
+    assert not runpod.writes
 
 
 def test_explicit_volume_reuses_lower_stock_location(runpod):
