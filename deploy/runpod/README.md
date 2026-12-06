@@ -11,6 +11,12 @@ The Gradio app sends audiobook renders to your own Runpod queue endpoint. Worker
 
 Keep using the saved endpoint for later books. The setup button can restore a disabled app-managed worker limit or raise it when you want more GPUs. Existing manually deployed endpoints can also be used by entering their endpoint ID.
 
+### Download completed audio directly
+
+For a regional Network Volume with S3 support, your PC can download each finished batch while the GPUs render the rest of the book. In Runpod, open **Credentials → S3 API keys → Create an S3 API key**. In the audiobook app, open **Advanced Runpod settings → Direct volume downloads**, enter the access key ID and secret, and select **Save S3 credentials**. The app discovers the attached volume using the Runpod API key's `serverless:read` and `volumes:read` permissions. [Runpod S3 setup and supported regions](https://docs.runpod.io/storage/s3-api)
+
+Direct downloads work with previously submitted batches on the same endpoint and volume. The app verifies file sizes, checksums, audio, and any required Whisper timing before adding each batch to the local saved-line count. With no saved S3 credentials, it collects through the worker queue. An unsuccessful batch that never published its file manifest may also need a worker to recover partial audio.
+
 ## Manually build the worker image
 
 From the repository root, replace the example image name with a versioned tag in your Docker Hub account. The [worker Dockerfile](Dockerfile) builds an x86-64 Linux image with CUDA 12.8, Python 3.12, Breeze, Whisper, and the Runpod handler.
@@ -53,7 +59,7 @@ Estimate compute cost by multiplying billable seconds by the GPU's per-second ra
 
 - If worker logs show `apt-get install --no-download` exiting with code 100 or a nine-minute `pip install` timeout under `/runpod-volume`, start the updated app and click **Set up Runpod** with the existing endpoint ID. Setup replaces the affected worker startup command on the same endpoint. If the app already reported a staging timeout, use **Resume saved Runpod render** after the repaired worker starts.
 - If a worker failed or a connection dropped, check the endpoint queue and worker logs, then choose **Resume saved Runpod render**. The app collects the checkpoints it can recover and retries incomplete work using the saved render settings. If a submission is awaiting a receipt, check the queue and reconnect after the worker starts so the app can find the original submission.
-- If Runpod reduced **Max workers** to zero after days of endpoint inactivity, click **Set up Runpod** to reactivate an app-managed endpoint. For a manually deployed endpoint, raise its limit to at least one in Runpod. Collection needs a worker to read the volume. [Endpoint settings](https://docs.runpod.io/serverless/endpoints/endpoint-configurations).
+- If Runpod reduced **Max workers** to zero after days of endpoint inactivity, direct S3 downloads can still read completed batches. To generate more audio or use worker-based collection, click **Set up Runpod** to reactivate an app-managed endpoint. For a manually deployed endpoint, raise its limit to at least one in Runpod. [Endpoint settings](https://docs.runpod.io/serverless/endpoints/endpoint-configurations).
 - Use **Stop generation** while the app is following the render, or **Cancel saved Runpod render** after reconnecting. If Runpod cannot confirm cancellation, check the endpoint queue and retry the cancellation. Collected local takes remain available for review.
 - Resume uses the cast and settings from submission. To apply an edited book, a revised cast, or a smaller batch size after an out-of-memory error, settle or cancel the saved run, then start a new render with the updated project and settings.
 

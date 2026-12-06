@@ -267,6 +267,31 @@ def _network_mounts(endpoint: dict) -> list[str]:
     return [_resource_id(volume) for volume in endpoint.get("networkVolumes") or []]
 
 
+def discover_network_volume(endpoint_id: str, api_key: str) -> tuple[str, str]:
+    """Return the data center and volume ID of an endpoint's regional mount."""
+    endpoint_id = validate_endpoint_id(endpoint_id)
+    with requests.Session() as session:
+        session.trust_env = False
+        control = _Control(session, api_key)
+        endpoint = control.request("GET", f"serverless/{endpoint_id}", scope="serverless:read")
+        if endpoint.get("id") != endpoint_id or endpoint.get("type") != "QUEUE":
+            raise RunpodError("Runpod S3 collection requires the configured queue endpoint.")
+        volume_id = _mounted_volume(endpoint)
+        if volume_id is None or endpoint.get("networkVolumes", [volume_id]) != [volume_id]:
+            raise RunpodError("Runpod S3 collection requires exactly one regional Network Volume on the endpoint.")
+        env = endpoint.get("env")
+        if isinstance(env, dict) and env.get("RUNPOD_VOLUME_PATH", "/runpod-volume") != "/runpod-volume":
+            raise RunpodError("Runpod S3 collection requires the Network Volume mounted at /runpod-volume.")
+        volume = control.request("GET", f"network-volumes/{volume_id}", scope="volumes:read")
+    if volume.get("id") != volume_id or volume.get("type") not in _REGIONAL_TIERS:
+        raise RunpodError("Runpod could not verify the regional Network Volume for S3 collection.")
+    region = _resource_id(volume.get("dataCenter"))
+    regions = endpoint.get("dataCenterIds")
+    if not isinstance(regions, list) or (regions and region not in regions):
+        raise RunpodError("The Runpod endpoint and its Network Volume must use the same data center for S3 collection.")
+    return region, volume_id
+
+
 def _github_worker_state(client: _Control, endpoint_id: str, endpoint: dict) -> str | None:
     image = endpoint.get("image")
     if endpoint.get("args") or endpoint.get("entrypoint") or endpoint.get("cmd"):

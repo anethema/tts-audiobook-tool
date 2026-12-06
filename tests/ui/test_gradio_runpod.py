@@ -7,7 +7,7 @@ import pytest
 gr = pytest.importorskip("gradio", minversion="6.17.3")
 
 from test_gradio_voice_workflow import VoiceApp
-from tts_audiobook_tool import gradio_app, web_api_keys, web_runpod_panel
+from tts_audiobook_tool import gradio_app, web_api_keys, web_runpod_panel, web_runpod_s3_settings
 from tts_audiobook_tool.generation_events import BookRenderTelemetry
 from tts_audiobook_tool.web_runpod_client import RunpodError
 
@@ -265,3 +265,48 @@ def test_runpod_render_and_resume_follow_shared_progress_and_download(runpod_ui,
 
     asyncio.run(exercise())
     assert events == ["start", "refresh", "resume", "refresh", "cancel"]
+
+
+def test_runpod_s3_settings_and_cli_share_saved_credentials(runpod_ui, monkeypatch):
+    endpoint = "render-endpoint"
+    first = (token_urlsafe(24), token_urlsafe(24))
+    next_pair = (token_urlsafe(24), token_urlsafe(24))
+    values = iter(next_pair)
+    encrypted = {}
+
+    def dpapi(method, _digest, data):
+        if method == "Protect":
+            token = f"protected fixture {len(encrypted)}".encode("ascii")
+            encrypted[token] = data
+            return token
+        return encrypted[data]
+
+    monkeypatch.setattr(web_api_keys, "_run_dpapi", dpapi)
+    monkeypatch.setattr(web_runpod_s3_settings, "getpass", lambda _: next(values))
+    web_runpod_panel._save_preferences(endpoint_id=endpoint)
+
+    async def exercise():
+        ui = VoiceApp()
+        save = ui.event("save_runpod_s3_credentials")
+        assert save.api_visibility == "private"
+        assert all(component.type == "password" for component in save.inputs[1:])
+        draft = ui.event("save_before_job")
+        assert all(component not in draft.inputs for component in save.inputs[1:])
+
+        (access, secret, status), = await ui.run(save, endpoint, *first)
+        assert (access, secret) == ("", "") and "saved" in status
+        assert web_runpod_s3_settings.load_s3_credentials(endpoint) == first
+        assert all(value not in status + runpod_ui.read_text(encoding="utf-8") for value in first)
+
+        assert web_runpod_s3_settings.main([]) == 0
+        assert web_runpod_s3_settings.load_s3_credentials(endpoint) == next_pair
+        (access, secret, status), = await ui.run(save, endpoint, "", "")
+        assert (access, secret) == ("", "") and "saved" in status
+        assert web_runpod_s3_settings.load_s3_credentials(endpoint) == next_pair
+
+        forget = ui.event("forget_runpod_s3_credentials")
+        (access, secret, status), = await ui.run(forget, endpoint)
+        assert (access, secret) == ("", "") and "Forgot" in status
+        assert web_runpod_s3_settings.load_s3_credentials(endpoint) is None
+
+    asyncio.run(exercise())

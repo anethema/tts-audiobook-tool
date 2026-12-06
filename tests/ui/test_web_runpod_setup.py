@@ -146,6 +146,32 @@ def runpod(monkeypatch, tmp_path):
     return provider
 
 
+def test_discover_network_volume_reads_exact_endpoint_and_volume(runpod):
+    runpod.endpoints[ENDPOINT_ID] = {**_manual_endpoint(), "networkVolumes": [VOLUME_ID]}
+    runpod.volumes[VOLUME_ID] = _volume()
+
+    assert setup.discover_network_volume(ENDPOINT_ID, KEY) == (REGION, VOLUME_ID)
+    assert [(method, path) for method, path, _, _ in runpod.calls] == [
+        ("GET", f"serverless/{ENDPOINT_ID}"), ("GET", f"network-volumes/{VOLUME_ID}"),
+    ]
+
+
+@pytest.mark.parametrize("change, error", [
+    ({"id": "different"}, "configured queue endpoint"),
+    ({"networkVolumes": ["alternate"]}, "exactly one"),
+    ({"mounts": {"network": [{"volumeId": VOLUME_ID}, {"volumeId": "alternate"}]}}, "exactly one"),
+    ({"dataCenterIds": [SECOND_REGION]}, "same data center"),
+    ({"env": {"RUNPOD_VOLUME_PATH": "/another"}}, "mounted at /runpod-volume"),
+])
+def test_discover_network_volume_rejects_inconsistent_endpoint(runpod, change, error):
+    runpod.endpoints[ENDPOINT_ID] = {**_manual_endpoint(), **change}
+    runpod.volumes[VOLUME_ID] = _volume()
+
+    with pytest.raises(RunpodError, match=error):
+        setup.discover_network_volume(ENDPOINT_ID, KEY)
+    assert not runpod.writes
+
+
 @pytest.fixture
 def legacy_endpoint(runpod, monkeypatch):
     template = worker_template(setup._ENDPOINT)

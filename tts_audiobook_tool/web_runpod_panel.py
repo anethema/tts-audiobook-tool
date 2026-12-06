@@ -15,6 +15,7 @@ from tts_audiobook_tool.web_runpod import (
     runpod_render_active, runpod_render_status, start_runpod_render,
 )
 from tts_audiobook_tool.web_runpod_client import MAX_PARALLEL_SUBMISSIONS, validate_endpoint_id
+from tts_audiobook_tool.web_runpod_s3_settings import forget_s3_credentials, save_s3_credentials, saved_s3_status
 from tts_audiobook_tool.web_runpod_setup import MAX_SETUP_WORKERS, setup_runpod
 
 
@@ -199,6 +200,17 @@ class RunpodPanel:
                     self.save = gr.Button("Save settings and key", size="sm")
                     self.forget = gr.Button("Forget key", size="sm")
                     self.test = gr.Button("Test connection", size="sm")
+                with gr.Accordion("Direct volume downloads", open=False):
+                    gr.Markdown(
+                        "Use a Runpod S3 API key with access to this endpoint's network volume. "
+                        "Both values are encrypted for your Windows user."
+                    )
+                    self.s3_access_key = gr.Textbox(label="Runpod S3 access key ID", type="password", interactive=True)
+                    self.s3_secret_key = gr.Textbox(label="Runpod S3 secret access key", type="password", interactive=True)
+                    with gr.Row():
+                        self.save_s3 = gr.Button("Save S3 credentials", size="sm")
+                        self.forget_s3 = gr.Button("Forget S3 credentials", size="sm")
+                    self.s3_status = gr.Markdown(saved_s3_status(defaults.endpoint_id))
             gr.Markdown(
                 "Runpod uses this book's text, cast, and reference recordings. Submitted jobs continue if this app closes."
             )
@@ -233,6 +245,7 @@ class RunpodPanel:
                 gr.update(value=saved.backend, interactive=True), saved.endpoint_id, saved.max_in_flight,
                 _saved_key_status(saved.endpoint_id),
                 gr.update(value=error, visible=bool(error)),
+                saved_s3_status(saved.endpoint_id),
             )
 
         def show_runpod_mode(backend):
@@ -302,6 +315,20 @@ class RunpodPanel:
                 return gr.skip(), _saved_key_status(endpoint), gr.update(value=str(exc), visible=True)
             return "", _saved_key_status(endpoint), gr.update(value=message, visible=True)
 
+        def save_runpod_s3_credentials(endpoint, access_key, secret_key):
+            try:
+                save_s3_credentials(endpoint, access_key, secret_key)
+            except (RunpodError, StoredApiKeyError) as exc:
+                return gr.skip(), gr.skip(), str(exc)
+            return "", "", saved_s3_status(endpoint)
+
+        def forget_runpod_s3_credentials(endpoint):
+            try:
+                message = forget_s3_credentials(endpoint)
+            except (RunpodError, StoredApiKeyError) as exc:
+                return gr.skip(), gr.skip(), str(exc)
+            return "", "", message
+
         def test_runpod_connection(endpoint, key):
             secret = (key or "").strip()
             try:
@@ -315,7 +342,8 @@ class RunpodPanel:
 
         app.load(
             restore_runpod_preferences,
-            outputs=[self.backend, self.endpoint, self.parallel, self.key_status, self.preference_status], **event,
+            outputs=[self.backend, self.endpoint, self.parallel, self.key_status, self.preference_status, self.s3_status],
+            **event,
         )
         self.backend.input(show_runpod_mode, self.backend, self.preference_status, **event)
         self.endpoint.input(
@@ -331,6 +359,11 @@ class RunpodPanel:
                         [self.key, self.key_status, self.connection_status], **event)
         self.forget.click(forget_runpod_key, self.endpoint, [self.key, self.key_status, self.connection_status], **event)
         self.test.click(test_runpod_connection, [self.endpoint, self.key], self.connection_status, **event)
+        s3_outputs = [self.s3_access_key, self.s3_secret_key, self.s3_status]
+        self.endpoint.change(lambda endpoint: ("", "", saved_s3_status(endpoint)), self.endpoint, s3_outputs, **event)
+        self.save_s3.click(save_runpod_s3_credentials, [self.endpoint, self.s3_access_key, self.s3_secret_key], s3_outputs,
+                           **event)
+        self.forget_s3.click(forget_runpod_s3_credentials, self.endpoint, s3_outputs, **event)
         gr.on([book.change, self.backend.change], self.runpod_snapshot, [book, self.backend],
               [self.resume, self.cancel, self.saved_status], **event)
 

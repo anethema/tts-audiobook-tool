@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 import gzip
 import hashlib
 import json
 from pathlib import Path
+from threading import Lock
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -25,6 +27,7 @@ from tts_audiobook_tool.constants_config import (
 from tts_audiobook_tool.generation_events import BookRenderTelemetry
 from tts_audiobook_tool.tts_models.breeze_base_model import BreezeBaseModel
 from tts_audiobook_tool.tts_models.tts_model_type import TtsModelType
+from tts_audiobook_tool.web_api_keys import StoredApiKeyError
 from tts_audiobook_tool.web_book_outputs import _open_render_project
 from tts_audiobook_tool.web_analysis_recovery import book_key
 from tts_audiobook_tool.web_render import (
@@ -38,6 +41,9 @@ from tts_audiobook_tool.web_runpod_collect import collect_shard, complete_line
 from tts_audiobook_tool.web_runpod_manifest import (
     describe, latest, manifest, phase, progress, render_directory, root, safe_child,
 )
+from tts_audiobook_tool.web_runpod_s3 import RunpodS3Storage
+from tts_audiobook_tool.web_runpod_s3_settings import load_s3_credentials
+from tts_audiobook_tool.web_runpod_setup import discover_network_volume
 from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettings
 
 
@@ -46,6 +52,12 @@ _ACTIVE = {"submitting", "running"}
 _MORE_LINES_NEEDED = "range complete. More lines need audio for export"
 _FINISHED_WITHOUT_EXPORT = {"complete", _MORE_LINES_NEEDED}
 _TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "EXPIRED"}
+_BUSY = {"IN_QUEUE", "IN_PROGRESS"}
+_S3_POLL_BATCH = 32
+_S3_POLL_WORKERS = 8
+_S3_VOLUME_CACHE_SECONDS = 120
+_s3_volumes = OrderedDict()
+_s3_volumes_lock = Lock()
 _book_revisions = WeakKeyDictionary()
 
 
@@ -109,6 +121,38 @@ def _get_plan(db, client=None):
     if client and plan["endpoint"] != client.endpoint_id:
         raise RunpodError("Select the endpoint saved with this Runpod render.")
     return plan
+
+
+def _s3_volume(endpoint_id, api_key):
+    cache_key = endpoint_id, hashlib.sha256(api_key.encode()).digest()
+    with _s3_volumes_lock:
+        binding = _s3_volumes.pop(cache_key, None)
+        if binding and binding[0] > time.monotonic():
+            _s3_volumes[cache_key] = binding
+            return binding[1]
+    try:
+        volume = discover_network_volume(endpoint_id, api_key)
+    except RunpodError as error:
+        raise RunpodError(f"Could not verify the Runpod volume for direct S3 collection. {error}") from None
+    with _s3_volumes_lock:
+        _s3_volumes[cache_key] = (time.monotonic() + _S3_VOLUME_CACHE_SECONDS, volume)
+        if len(_s3_volumes) > 16:
+            _s3_volumes.popitem(last=False)
+    return volume
+
+
+@contextmanager
+def _collection_storage(client, api_key):
+    try:
+        credentials = load_s3_credentials(client.endpoint_id)
+    except StoredApiKeyError as error:
+        raise RunpodError(f"Could not load Runpod S3 credentials. {error}") from None
+    if credentials is None:
+        yield None
+        return
+    region, volume_id = _s3_volume(client.endpoint_id, api_key.strip())
+    with RunpodS3Storage(region, volume_id, *credentials) as storage:
+        yield storage
 
 
 def _notify(db, plan, callback, *, assembling=False):
@@ -194,6 +238,9 @@ def start_runpod_render(
         snapshot = uuid4().hex
         digest = ""
         if missing:
+            with _collection_storage(client, api_key) as storage:
+                if storage is not None:
+                    storage.check_access(cancel_event=cancel_event)
             settings = {"language_code": language, "validate_audio": validate_audio, "batch_size": batch_size,
                         "model_options": options, "word_substitutions": session.word_substitutions,
                         "strictness": strictness, "max_retries": max_retries, "runtime_settings": asdict(runtime)}
@@ -304,48 +351,102 @@ def _receipt(client, row):
     return result["job_id"]
 
 
-def _refresh_shards(session, db, plan, client, cancel_event):
-    # Rotate through queued jobs. Limit polling work per browser update and
-    # import only one shard at a time so each set of takes is committed promptly.
-    rows = db.execute(
-        "SELECT * FROM shards WHERE plan=? AND state IN ('submitted','uncertain','recover') "
-        "AND polled<=? ORDER BY polled,rowid LIMIT 8", (plan["id"], time.time() - 2),
-    ).fetchall()
+def _shard_reply(db, client, row, storage, cancel_event):
+    job_id = row["job_id"]
+    if job_id:
+        return client.status(job_id)
+    if storage is not None:
+        storage.check_access(cancel_event=cancel_event)
+    job_id = _receipt(client, row)
+    if job_id:
+        with db:
+            db.execute("UPDATE shards SET job_id=?,state='submitted' WHERE token=?", (job_id, row["token"]))
+        return client.status(job_id)
+    if time.time() - row["submitted"] >= JOB_TTL_SECONDS:
+        return {"status": "EXPIRED"}
+    # Lookup itself runs on a paid worker. Once the first lookup misses,
+    # leave further lookups to an explicit reconnect.
+    with db:
+        db.execute("UPDATE shards SET state='awaiting' WHERE token=?", (row["token"],))
+    return None
+
+
+def _worker_failed(reply):
+    output = reply.get("output")
+    return reply.get("status") != "COMPLETED" or (isinstance(output, dict) and "error" in output)
+
+
+def _shard_replies(db, client, rows, storage, cancel_event):
+    if storage is not None:
+        # Run independent status calls concurrently. Handle published shards
+        # before inspecting failures that may require a queued recovery job.
+        with ThreadPoolExecutor(max_workers=_S3_POLL_WORKERS) as pool:
+            futures = {pool.submit(client.status, row["job_id"]): row for row in rows if row["job_id"]}
+            failures = []
+            try:
+                for future in as_completed(futures):
+                    if _cancelled(cancel_event):
+                        return
+                    row, reply = futures[future], future.result()
+                    if reply.get("status") in _TERMINAL and _worker_failed(reply):
+                        failures.append((row, reply))
+                    else:
+                        yield row, reply
+            finally:
+                for future in futures:
+                    future.cancel()
+        yield from failures
+        rows = [row for row in rows if not row["job_id"]]
     for row in rows:
         if _cancelled(cancel_event):
             return
-        token = row["token"]
-        job_id = row["job_id"]
-        if not job_id:
-            job_id = _receipt(client, row)
-            if job_id:
-                with db:
-                    db.execute("UPDATE shards SET job_id=?,state='submitted' WHERE token=?", (job_id, token))
-            elif time.time() - row["submitted"] < JOB_TTL_SECONDS:
-                # Lookup itself runs on a paid worker. Once the first lookup
-                # misses, leave further lookups to an explicit reconnect.
-                with db:
-                    db.execute("UPDATE shards SET state='awaiting' WHERE token=?", (token,))
-                continue
-        reply = client.status(job_id) if job_id else {"status": "EXPIRED"}
-        status = reply.get("status")
-        if status in {"IN_QUEUE", "IN_PROGRESS"}:
-            with db:
-                db.execute("UPDATE shards SET polled=? WHERE token=?", (time.time(), token))
-            continue
-        if status not in _TERMINAL:
-            raise RunpodError("Runpod returned an unrecognized job state.")
-        indices = json.loads(row["lines"])
-        work = render_directory(session, plan)
-        with _render_lock(work), _open_render_project(work) as project:
-            saved = collect_shard(client, project, token, indices, validated=plan["validate_audio"],
-                                  cancel_event=cancel_event)
-        state = "collected" if len(saved) == len(indices) else "incomplete"
-        if state == "incomplete" and row["state"] == "recover":
-            state = "pending"
-        with db:
-            db.execute("UPDATE shards SET state=?, saved=?,polled=0 WHERE token=?", (state, len(saved), token))
+        reply = _shard_reply(db, client, row, storage, cancel_event)
+        if reply is not None:
+            yield row, reply
+
+
+def _refresh_shards(session, db, plan, client, cancel_event, *, storage=None, on_shard_saved=None):
+    # Rotate through the jobs that haven't been polled recently.
+    if _cancelled(cancel_event):
         return
+    rows = db.execute(
+        "SELECT * FROM shards WHERE plan=? AND state IN ('submitted','uncertain','recover') "
+        "AND polled<=? ORDER BY polled,rowid LIMIT ?",
+        (plan["id"], time.time() - 2, 8 if storage is None else _S3_POLL_BATCH),
+    ).fetchall()
+    if not rows:
+        return
+    with ExitStack() as project_stack, closing(_shard_replies(db, client, rows, storage, cancel_event)) as replies:
+        project = None
+        for row, reply in replies:
+            if _cancelled(cancel_event):
+                return
+            token = row["token"]
+            status = reply.get("status")
+            if status in _BUSY:
+                with db:
+                    db.execute("UPDATE shards SET polled=? WHERE token=?", (time.time(), token))
+                continue
+            if status not in _TERMINAL:
+                raise RunpodError("Runpod returned an unrecognized job state.")
+            if project is None:
+                work = render_directory(session, plan)
+                project_stack.enter_context(_render_lock(work))
+                project = project_stack.enter_context(_open_render_project(work))
+            indices = json.loads(row["lines"])
+            saved = collect_shard(
+                client, project, token, indices, validated=plan["validate_audio"], cancel_event=cancel_event,
+                storage=storage, fallback_if_missing=storage is not None and _worker_failed(reply),
+            )
+            state = "collected" if len(saved) == len(indices) else "incomplete"
+            if state == "incomplete" and row["state"] == "recover":
+                state = "pending"
+            with db:
+                db.execute("UPDATE shards SET state=?, saved=?,polled=0 WHERE token=?", (state, len(saved), token))
+            if storage is None:
+                return
+            if on_shard_saved is not None:
+                on_shard_saved()
 
 
 def _finish(session, db, plan, on_telemetry, cancel_event):
@@ -387,7 +488,7 @@ def _finish(session, db, plan, on_telemetry, cancel_event):
 
 def refresh_runpod_render(session, *, endpoint_id, api_key, on_telemetry=None, cancel_event=None, on_status=None):
     client = RunpodClient(endpoint_id, api_key)
-    with manifest(session, write=True) as db:
+    with manifest(session, write=True) as db, ExitStack() as connections:
         plan = _get_plan(db, client)
         _check_revision(session, plan)
         output = None
@@ -400,13 +501,35 @@ def refresh_runpod_render(session, *, endpoint_id, api_key, on_telemetry=None, c
             return describe(db, plan), None
         if plan["phase"] not in _ACTIVE:
             raise RunpodError(describe(db, plan) + " Resume the saved render to continue.")
+        if _cancelled(cancel_event):
+            return describe(db, plan), None
+        storage = connections.enter_context(_collection_storage(client, api_key)) if plan["sha256"] else None
         if plan["phase"] == "submitting":
+            if storage is not None:
+                storage.check_access(cancel_event=cancel_event)
             _submit(session, db, plan, client, cancel_event, on_status=on_status)
-        _refresh_shards(session, db, plan, client, cancel_event)
+        latest_update = None
+
+        def report_telemetry(update):
+            nonlocal latest_update
+            if update != latest_update:
+                on_telemetry(update)
+                latest_update = update
+
+        telemetry = report_telemetry if on_telemetry else None
+
+        def report_shard_saved():
+            _notify(db, plan, telemetry)
+            if on_status:
+                on_status(describe(db, plan))
+
+        _refresh_shards(session, db, plan, client, cancel_event, storage=storage, on_shard_saved=report_shard_saved)
         if _cancelled(cancel_event):
             return describe(db, plan), None
         states = {row[0] for row in db.execute("SELECT DISTINCT state FROM shards WHERE plan=?", (plan["id"],))}
         if "pending" in states:
+            if storage is not None:
+                storage.check_access(cancel_event=cancel_event)
             _submit(session, db, plan, client, cancel_event, on_status=on_status)
         elif states <= {"collected", "incomplete", "awaiting"}:
             if "awaiting" in states:
@@ -418,8 +541,8 @@ def refresh_runpod_render(session, *, endpoint_id, api_key, on_telemetry=None, c
             if "incomplete" in states:
                 phase(db, plan, "incomplete")
                 raise RunpodError(describe(db, plan) + " Resume to retry incomplete shards from their saved checkpoints.")
-            output = _finish(session, db, plan, on_telemetry, cancel_event)
-        _notify(db, plan, on_telemetry)
+            output = _finish(session, db, plan, telemetry, cancel_event)
+        _notify(db, plan, telemetry)
         return describe(db, plan), output
 
 

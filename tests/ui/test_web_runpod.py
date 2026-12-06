@@ -1,5 +1,7 @@
 """Render coordination against a temporary worker volume and a simulated queue."""
 import base64
+from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -124,6 +126,143 @@ def test_uncertain_submission_resolves_by_receipt_without_replay(queue):
     assert output is None and "2/2" in status
     assert "lookup" in fake.calls
     assert len(fake.submissions) == 1
+
+
+@pytest.fixture
+def direct_storage(monkeypatch):
+    calls = []
+    monkeypatch.setattr(web_runpod, "_s3_volumes", OrderedDict())
+    monkeypatch.setattr(web_runpod, "load_s3_credentials", lambda endpoint: ("test-user", "test-secret"))
+
+    def discover(endpoint, api_key):
+        assert endpoint == AUTH["endpoint_id"] and api_key == AUTH["api_key"]
+        calls.append("discover")
+        return "EU-RO-1", "storage123"
+
+    class Storage:
+        def __init__(self, region, volume, key, secret):
+            assert (region, volume, key, secret) == ("EU-RO-1", "storage123", "test-user", "test-secret")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            calls.append("close")
+
+        def check_access(self, *, cancel_event=None):
+            calls.append("head")
+
+        def read_manifest(self, token, *, cancel_event=None):
+            shard = runpod_worker._volume() / "renders" / token
+            request = json.loads((shard / "request.json").read_bytes())
+            calls.append("manifest")
+            return json.dumps(runpod_worker._artifacts(shard, request)).encode()
+
+        def download_artifacts(self, token, entries, folder, *, cancel_event=None):
+            segments = runpod_worker._volume() / "renders" / token / "segments"
+            calls.append("download")
+            for _, name, _, _ in entries:
+                (folder / name).write_bytes((segments / name).read_bytes())
+
+    monkeypatch.setattr(web_runpod, "discover_network_volume", discover)
+    monkeypatch.setattr(web_runpod, "RunpodS3Storage", Storage)
+    return Storage, calls
+
+
+def test_successful_saved_render_collects_from_s3_without_launching_storage_jobs(queue, direct_storage, monkeypatch):
+    session, fake = queue
+    _, calls = direct_storage
+    monkeypatch.setattr(fake, "status", lambda job_id: {"status": "COMPLETED"})
+    web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
+
+    status, output = web_runpod.refresh_runpod_render(session, **AUTH)
+
+    assert output is None and "2/2" in status
+    assert fake.calls == ["stage"]
+    assert calls == ["discover", "head", "close", "manifest", "download", "close"]
+
+
+def test_invalid_s3_credentials_prevent_worker_submission(queue, direct_storage, monkeypatch):
+    session, fake = queue
+    storage, _ = direct_storage
+
+    def rejected(*args, **kwargs):
+        raise RunpodError("Runpod S3 could not access the volume.")
+
+    monkeypatch.setattr(storage, "check_access", rejected)
+    with pytest.raises(RunpodError, match="could not access"):
+        web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
+
+    assert not fake.calls and not fake.submissions
+    assert not web_runpod.runpod_render_status(session)
+
+
+@pytest.mark.parametrize("status, fallback", [
+    ({"status": "COMPLETED"}, False),
+    ({"status": "COMPLETED", "output": {"error": "worker failed"}}, True),
+    ({"status": "EXPIRED"}, True),
+])
+def test_missing_s3_manifest_only_launches_recovery_for_unsuccessful_or_expired_shards(
+    queue, direct_storage, monkeypatch, status, fallback,
+):
+    session, fake = queue
+    storage, _ = direct_storage
+    monkeypatch.setattr(storage, "read_manifest", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fake, "status", lambda job_id: status)
+    web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
+
+    if fallback:
+        assert "2/2" in web_runpod.refresh_runpod_render(session, **AUTH)[0]
+        assert "collect" in fake.calls
+    else:
+        with pytest.raises(RunpodError, match="artifact manifest is missing"):
+            web_runpod.refresh_runpod_render(session, **AUTH)
+        assert "0/2" in web_runpod.runpod_render_status(session)
+        assert fake.calls == ["stage"]
+
+
+def test_s3_refresh_polls_concurrently_and_opens_project_once_for_ready_shards(queue, direct_storage, monkeypatch):
+    session, fake = queue
+    web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
+    with web_runpod.manifest(session, write=True) as db:
+        plan = web_runpod.latest(db)
+        with db:
+            db.execute("UPDATE shards SET lines='[0]' WHERE plan=?", (plan["id"],))
+            db.executemany(
+                "INSERT INTO shards(plan,token,lines,state,job_id) VALUES(?,?,?,'submitted',?)",
+                [(plan["id"], "f" * 32, "[1]", "job-2"), (plan["id"], "a" * 32, "[1]", "job-3")],
+            )
+    check = threading.Barrier(3)
+
+    def job_status(job_id):
+        check.wait(timeout=5)
+        return {"status": "IN_QUEUE" if job_id == "job-3" else "COMPLETED"}
+
+    opens, imported, updates, statuses = [], [], [], []
+    original_open = web_runpod._open_render_project
+
+    @contextmanager
+    def open_once(path):
+        opens.append(path)
+        with original_open(path) as project:
+            yield project
+
+    def collect(client, project, token, indices, *, storage, fallback_if_missing, **kwargs):
+        assert storage and not fallback_if_missing
+        assert len(imported) == len(updates) == len(statuses)
+        imported.extend(indices)
+        return set(indices)
+
+    monkeypatch.setattr(fake, "status", job_status)
+    monkeypatch.setattr(web_runpod, "_open_render_project", open_once)
+    monkeypatch.setattr(web_runpod, "collect_shard", collect)
+    status, _ = web_runpod.refresh_runpod_render(session, **AUTH, on_telemetry=updates.append, on_status=statuses.append)
+
+    assert sorted(imported) == [0, 1]
+    assert len(opens) == 1
+    assert [(update.processed, update.total) for update in updates] == [(1, 2), (2, 2)]
+    assert "1/2" in statuses[0] and "2/2" in statuses[1]
+    assert "1 submitted" in status and "2 collected" in status
 
 
 @pytest.mark.parametrize("finish", [True, False], ids=["cold-start-succeeds", "queue-timeout"])
