@@ -305,7 +305,7 @@ class OptionsMenu:
         MenuUtil.options_menu(
             state=state,
             heading_text="AAC/M4B bitrate",
-            subheading="Bitrate when the audiobook file type is set to AAC/M4B",
+            subheading="Used for new AAC takes and the final audiobook export.",
             labels=AAC_BITRATES,
             values=AAC_BITRATES,
             current_value=state.prefs.aac_bitrate,

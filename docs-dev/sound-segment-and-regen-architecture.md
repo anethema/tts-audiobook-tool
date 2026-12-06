@@ -14,11 +14,13 @@ This document describes:
 
 ### 1. Where Sound Segment Files Are Saved
 
-The project's `segments/` directory stores FLAC takes by default. In the browser, **Speech runtime preferences → Segment format for new renders** also offers AAC (`.m4a`). Each render project records its checkpoint format in `project.json`. Older projects resume in FLAC.
+Local and Runpod audiobook generation save new takes as AAC (`.m4a`) at the selected M4B bitrate. Resuming a project reuses its existing takes, including FLAC files, and writes any newly generated lines as AAC.
 
 `ProjectSoundSegments` builds the index from disk on first use. The writer publishes the timing JSON, then the audio, and updates the affected line before reporting a save. The watcher reconciles individual paths against disk, including both ends of a rename. Directory replacement and explicit recovery trigger a full rebuild.
 
-AAC encoding, publication and pruning run on a bounded CPU worker while synthesis continues. Generation waits for outstanding writes before exporting. Compatible mono AAC takes can be copied into the M4B. The exporter adjusts pauses to fit AAC packet boundaries and records the resulting line durations in chapter and reader metadata. Joins without enough silence and takes needing different processing can be rebuilt. Effects spanning the mix use continuous waveform export.
+AAC encoding, publication and pruning run on a bounded CPU worker while synthesis continues. Generation waits for outstanding writes before exporting. If a line needs peak limiting at the default loudness, its M4A also carries the leveled audio in a second AAC track at the same bitrate. This lets a normal mono M4B export copy the prepared packets while keeping the original-level track available for other processing.
+
+The exporter adjusts pauses to fit AAC packet boundaries and records the resulting line durations in chapter and reader metadata. It can rebuild joins without enough silence and takes that need different processing on background workers. One coordinator writes packets in book order. Effects spanning the mix use continuous waveform export.
 
 ### 2. Sound Segment Filename Schema
 
@@ -26,7 +28,7 @@ Filenames are constructed by `SoundSegmentUtil.make_file_name()` (`sound_segment
 
 **Normal (non-real-time) pattern:**
 ```
-[{idx}] [{hash}] [{model}] [{voice}][{num_errors}]{text_preview}.flac
+[{idx}] [{hash}] [{model}] [{voice}][{num_errors}]{text_preview}.m4a
 ```
 
 **Real-time pattern:**
@@ -47,7 +49,7 @@ Filenames are constructed by `SoundSegmentUtil.make_file_name()` (`sound_segment
 
 **Example filename:**
 ```
-[00024] [3ae0f21b9de65a3c] [vibevoice] [sy_even_if_ch1_c] [5] With_Lord_knows_what_s_beyond.flac
+[00024] [3ae0f21b9de65a3c] [vibevoice] [sy_even_if_ch1_c] [5] With_Lord_knows_what_s_beyond.m4a
 ```
 
 ### 3. How Word Error Counts Are Encoded

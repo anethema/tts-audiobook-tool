@@ -53,16 +53,21 @@ def test_preferences_round_trip_without_console_writes_and_save_failure_keeps_ol
     selected_bitrate = next(item for item in AAC_BITRATES if item != AAC_BITRATE_DEFAULT)
     options = WebRuntimeSettings(
         force_cpu=True, whisper_variant=SttVariant.LARGE_V3.id, whisper_device=SttConfig.CPU_INT8FLOAT32.id,
-        save_generation_logs=True, aac_bitrate=selected_bitrate, checkpoint_format="aac",
+        save_generation_logs=True, aac_bitrate=selected_bitrate,
     )
     save_runtime_settings(options, path=browser)
-    assert load_runtime_settings(path=browser) == options
     assert console.read_text(encoding="utf-8") == '{"console-only": "exact bytes"}'
     if os.name != "nt":
         assert not stat.S_IMODE(browser.stat().st_mode) & 0o077
-    assert set(json.loads(browser.read_text(encoding="utf-8"))["runtime"]) == {
-        "force_cpu", "whisper_variant", "whisper_device", "save_generation_logs", "aac_bitrate", "checkpoint_format",
+    payload = json.loads(browser.read_text(encoding="utf-8"))
+    assert set(payload["runtime"]) == {
+        "force_cpu", "whisper_variant", "whisper_device", "save_generation_logs", "aac_bitrate",
     }
+    assert load_runtime_settings(path=browser) == options
+
+    payload["runtime"]["checkpoint_format"] = "flac"
+    browser.write_text(json.dumps(payload), encoding="utf-8")
+    assert load_runtime_settings(path=browser) == options
 
     def fail_replace(self, destination):
         raise OSError("test save interrupted")
@@ -85,11 +90,13 @@ def test_runtime_panel_restores_saved_fields_for_a_fresh_page(monkeypatch, tmp_p
 
     with gr.Blocks() as app:
         panel = web_runtime_panel.create_runtime_panel(gr.State(None), app=app, private_event={"api_visibility": "private"})
-    assert len(panel.inputs) == 6
+    assert len(panel.inputs) == 5
+    assert all(component["props"].get("label") != "Segment format for new renders"
+               for component in app.config["components"])
     assert panel.snapshot(False, "", "", False) == WebRuntimeSettings()
     handlers = {item.name: item.fn for item in app.fns.values()}
     selected_bitrate = next(item for item in AAC_BITRATES if item != AAC_BITRATE_DEFAULT)
-    values = (True, SttVariant.LARGE_V3.id, SttConfig.CPU_INT8FLOAT32.id, True, selected_bitrate, "aac")
+    values = (True, SttVariant.LARGE_V3.id, SttConfig.CPU_INT8FLOAT32.id, True, selected_bitrate)
     assert handlers["save_preferences"](*values)["value"] == "Saved browser preferences."
-    assert handlers["restore_preferences"]()[:6] == values
+    assert handlers["restore_preferences"]()[:5] == values
     assert "show_log" in handlers

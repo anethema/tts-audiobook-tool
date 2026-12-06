@@ -8,6 +8,7 @@ GenerateUtil.generate_files(...). make_generate_state() builds the minimal
 State those tests drive.
 """
 
+from collections import deque
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Iterator, cast
@@ -53,6 +54,30 @@ class StubValidationResult:
         return "Failed" if self.is_fail else "Passed"
 
 
+class CompletedCheckpointWriter:
+    """Treat stubbed writes as immediately complete without a scheduling race."""
+
+    def __init__(self, _batch_size: int) -> None:
+        self._pending = deque()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        assert not self._pending
+
+    @property
+    def pending(self):
+        return len(self._pending)
+
+    def submit(self, write):
+        self._pending.append(write())
+
+    def collect(self, *, drain=False, make_space=False):
+        while self._pending:
+            yield self._pending.popleft()
+
+
 @contextmanager
 def generate_files_mock_stack(
         batch_side_effect: Any,
@@ -87,10 +112,13 @@ def generate_files_mock_stack(
         patch("tts_audiobook_tool.generate_util.Stt.has_instance", return_value=False),
     ]
     if mock_save:
-        patches.append(patch(
-            "tts_audiobook_tool.generate_util.GenerateUtil.save_sound_and_timing_json",
-            return_value=("", "saved.wav"),
-        ))
+        patches.extend([
+            patch("tts_audiobook_tool.generate_util.CheckpointWriteQueue", CompletedCheckpointWriter),
+            patch(
+                "tts_audiobook_tool.generate_util.GenerateUtil.save_sound_and_timing_json",
+                return_value=("", "saved.m4a"),
+            ),
+        ])
 
     for patcher in patches:
         patcher.start()

@@ -1685,7 +1685,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         def generate_audiobook(
             session, voices, model, validate, batch, settings,
             strictness, retries, export, first, last, regenerate, performance_cues, character_voices,
-            force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
+            force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate,
             remote_endpoint, remote_config, backend, endpoint_id, pasted_key, parallel_submissions,
             request: gr.Request, *narrator_fields,
         ):
@@ -1703,7 +1703,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             try:
                 narrator = voice_panel.snapshot(*narrator_fields)
                 runtime = runtime_panel.snapshot(
-                    force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
+                    force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate,
                 )
                 if is_runpod:
                     endpoint_id, key = runpod_credentials(endpoint_id, pasted_key)
@@ -1803,7 +1803,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
 
         def compare_samples(
             models, text, language, settings, force_cpu, whisper_model, whisper_device, save_generation_logs,
-            aac_bitrate, checkpoint_format,
+            aac_bitrate,
             remote_endpoint, remote_config,
             request: gr.Request, progress=gr.Progress(), *narrator_fields,
         ):
@@ -1818,7 +1818,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             try:
                 voice = voice_panel.snapshot(*narrator_fields)
                 runtime = runtime_panel.snapshot(
-                    force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
+                    force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate,
                 )
             except (WebRenderError, WebRuntimeSettingsError) as exc:
                 yield [voice_status(str(exc)), gr.skip(), *[gr.skip() for _ in sample_players]]

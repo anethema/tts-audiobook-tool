@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+from tts_audiobook_tool.constants import AAC_BITRATES
 from tts_audiobook_tool.menus.concat_menu import (
     ConcatMenu,
     REASON_PAUSES_SUBHEADING,
@@ -13,8 +14,7 @@ from tts_audiobook_tool.state import State
 
 
 def test_concat_menu_places_reason_pauses_in_pause_timing_rules_submenu() -> None:
-    # "Pause modulation" (a submenu holding the pause-related settings)
-    # follows File type in Options; Post-processing starts with Loudness
+    # The Options group starts with bitrate, followed by pause modulation.
     project = Project.model_validate({})
     prefs = SimpleNamespace(aac_bitrate="128k")
     state = cast(State, SimpleNamespace(project=project, prefs=prefs))
@@ -36,8 +36,17 @@ def test_concat_menu_places_reason_pauses_in_pause_timing_rules_submenu() -> Non
     options_index = superlabels.index("Options")
     post_processing_index = superlabels.index("Post-processing")
 
+    assert labels[options_index].startswith("AAC/M4B bitrate")
+    assert "128k" in labels[options_index]
+    assert all(not label.startswith("File type") for label in labels)
     assert labels[options_index + 1] == "Pause modulation"
     assert labels[post_processing_index].startswith("Loudness")
+
+    with patch("tts_audiobook_tool.menus.options_menu.MenuUtil.options_menu") as options:
+        items[options_index].handler(state, items[options_index])
+
+    assert options.call_args.kwargs["values"] == AAC_BITRATES
+    assert options.call_args.kwargs["current_value"] == "128k"
 
     with patch("tts_audiobook_tool.menus.concat_menu.MenuUtil.menu") as menu:
         ConcatMenu.prosody_modulation_menu(state)

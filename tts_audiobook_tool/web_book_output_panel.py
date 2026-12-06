@@ -15,10 +15,11 @@ from tts_audiobook_tool.constants_config import (
 )
 from tts_audiobook_tool.reason_pauses import ReasonPauseTypes
 from tts_audiobook_tool.web_book_outputs import (
-    BookExportOptions, WebBookOutputError, export_book_audio_parts, get_book_export_path, get_book_take_path,
-    list_book_exports, list_book_render_runs, review_book_line,
+    BookExportOptions, WebBookOutputError, export_book_audio_parts, get_book_export_path, get_book_render_bitrate,
+    get_book_take_path, list_book_exports, list_book_render_runs, review_book_line,
 )
 from tts_audiobook_tool.web_reader import reader_link
+from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettingsError, load_runtime_settings
 
 
 def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
@@ -36,10 +37,6 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
         with gr.Row():
             first = gr.Number(label="First line", value=1, minimum=1, precision=0)
             last = gr.Number(label="Last line", minimum=1, precision=0, info="Leave blank for the end of the book.")
-            file_type = gr.Dropdown(
-                label="File type", choices=[(item.label, item.id) for item in ExportType],
-                value=ExportType.AAC.id, interactive=True,
-            )
         with gr.Accordion("Export options", open=False):
             with gr.Row():
                 bookmarks = gr.Textbox(label="Bookmark lines", info="Enter comma-separated line numbers for a single file.")
@@ -109,14 +106,23 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
         return gr.update(choices=choices, value=selected), show_status(message)
 
     def select_rendering(session, run_id):
-        try:
-            choices = list_book_exports(session, run_id) if session is not None and run_id else []
-        except (OSError, WebBookOutputError):
-            choices = []
+        choices = []
+        render_bitrate = None
+        if session is not None and run_id:
+            try:
+                choices = list_book_exports(session, run_id)
+                render_bitrate = get_book_render_bitrate(session, run_id)
+            except (OSError, WebBookOutputError):
+                pass
+        if render_bitrate is None:
+            try:
+                render_bitrate = load_runtime_settings().aac_bitrate
+            except WebRuntimeSettingsError:
+                render_bitrate = AAC_BITRATE_DEFAULT
         return (
             gr.update(value=None, visible=False), gr.update(choices=[], value=None, visible=False),
             gr.update(value=None, visible=False), gr.update(choices=list(choices), value=None),
-            gr.update(value=None, visible=False), gr.update(value=None, visible=False),
+            gr.update(value=None, visible=False), gr.update(value=None, visible=False), render_bitrate,
         )
 
     def read_line(session, run_id, line_number):
@@ -164,20 +170,17 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
             return gr.update(value=None, visible=False), gr.update(value=None, visible=False), show_status(str(error))
 
     def make_export(
-        session, run_id, first_line, last_line, file_type_id, marks, split_lines, use_sections, bit_rate, loudness_id, pause_id, treble_id,
+        session, run_id, first_line, last_line, marks, split_lines, use_sections, bit_rate, loudness_id, pause_id, treble_id,
         tone_id, stereo_id, effect, subdivide, sentence, use_upsampler, trim, gap,
     ):
         try:
             if session is None or not run_id:
                 raise WebBookOutputError("Choose a rendering first.")
-            container = ExportType.get_by_id(file_type_id)
-            if container is None:
-                raise WebBookOutputError("Choose a file type.")
             results = export_book_audio_parts(
                 session, run_id, first_line=first_line, last_line=last_line, bookmarks=_parse_lines(marks, "bookmark"),
                 cut_lines=_parse_lines(split_lines, "split") or (), split_at_sections=use_sections,
                 options=BookExportOptions(
-                    export_type=container, aac_bitrate=bit_rate, normalization_type=NormalizationType.from_id(loudness_id),
+                    export_type=ExportType.AAC, aac_bitrate=bit_rate, normalization_type=NormalizationType.from_id(loudness_id),
                     reason_pauses=ReasonPauseTypes.get_by_id(pause_id), high_shelf=HighShelfEq.get_by_id(treble_id),
                     room_tone=RoomTone.get_by_id(tone_id), room_reverb_stereo=RoomReverbStereo.get_by_id(stereo_id),
                     use_break_sound_effect=effect, subdivide_phrases=subdivide,
@@ -207,14 +210,15 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
     refresh.click(find_renderings, [book, runs], [runs, status], **private_event)
     book.change(find_renderings, [book, runs], [runs, status], **private_event)
     runs.change(
-        select_rendering, [book, runs], [line_text, takes, take_audio, export_history, download, reader], **private_event,
+        select_rendering, [book, runs], [line_text, takes, take_audio, export_history, download, reader, bitrate],
+        **private_event,
     )
     review.click(read_line, [book, runs, line], [line_text, takes, status], **private_event)
     takes.change(play_take, [book, runs, line, takes], [take_audio, status], **private_event)
     export_history.input(open_export, [book, runs, export_history], [download, reader, status], **private_event)
     export.click(
         make_export, [
-            book, runs, first, last, file_type, bookmarks, cuts, split_sections, bitrate, loudness, pauses, treble, room_tone, stereo,
+            book, runs, first, last, bookmarks, cuts, split_sections, bitrate, loudness, pauses, treble, room_tone, stereo,
             section_effect, subdivisions, sentence_pause, upsample, limit_gaps, max_gap,
         ], [download, reader, export_history, status], **private_event,
     )

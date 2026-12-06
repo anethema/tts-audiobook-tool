@@ -150,7 +150,7 @@ def test_retry_limit_resets_only_when_more_audio_is_saved(monkeypatch, session):
     ]
     assert shutdowns == [1, 2, 3, 4, 5]
     assert "1 selected line still needs audio (3)." in console[-1]
-    assert len(list(Path(session.project_dir).glob("renders/*/segments/*.flac"))) == 1
+    assert len(list(Path(session.project_dir).glob("renders/*/segments/*.m4a"))) == 1
 
 
 def test_regeneration_resumes_complete_staged_takes_and_keeps_the_old_takes_until_publication(monkeypatch, session):
@@ -164,10 +164,10 @@ def test_regeneration_resumes_complete_staged_takes_and_keeps_the_old_takes_unti
                 old_takes.append(_save_take(state, index))
         elif len(requests) == 2:
             _save_take(state, 1, staging_dir)
-            _save_take(state, 2, staging_dir).write_bytes(b"truncated FLAC")
+            _save_take(state, 2, staging_dir).write_bytes(b"truncated AAC")
         else:
             assert all(path.is_file() for path in old_takes)
-            assert len(list(Path(staging_dir).glob("*.flac"))) == 1
+            assert len(list(Path(staging_dir).glob("*.m4a"))) == 1
             _save_take(state, 2, staging_dir)
         return f"job-{len(requests)}"
 
@@ -187,7 +187,7 @@ def test_regeneration_resumes_complete_staged_takes_and_keeps_the_old_takes_unti
     staging_dir = requests[1][1]
     assert requests == [({0, 1, 2, 3}, ""), ({1, 2}, staging_dir), ({2}, staging_dir)]
     assert staging_dir and not Path(staging_dir).exists()
-    published = sorted(path for path in old_takes[0].parent.glob("*.flac") if " [take " in path.stem)
+    published = sorted(path for path in old_takes[0].parent.glob("*.m4a") if " [take " in path.stem)
     assert [path.name[:7] for path in published] == ["[00002]", "[00003]"]
 
 

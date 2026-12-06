@@ -9,6 +9,7 @@ from tts_audiobook_tool.concat_util import ConcatUtil
 from tts_audiobook_tool.constants import *
 from tts_audiobook_tool.constants_config import *
 from tts_audiobook_tool.menus.menu_util import MAX_AUTO_HOTKEY_MENU_ITEMS, MenuItem, MenuUtil
+from tts_audiobook_tool.menus.options_menu import OptionsMenu
 from tts_audiobook_tool.text_ops.range_string_util import RangeStringUtil
 from tts_audiobook_tool import text_util
 from tts_audiobook_tool.project_support.project_util import ProjectUtil
@@ -61,11 +62,6 @@ class ConcatMenu:
             return label
 
         def make_items(_: State) -> list[MenuItem]:
-
-            file_type_value = state.project.export_type.label
-            if state.project.export_type == ExportType.AAC:
-                file_type_value += f" {COL_DIM}{state.prefs.aac_bitrate}"
-
             items = []
 
             items.append(
@@ -85,8 +81,8 @@ class ConcatMenu:
 
             items.append(
                 MenuItem(
-                    lambda _: make_menu_label("File type", file_type_value),
-                    lambda _, __: ConcatMenu.file_type_menu(state),
+                    lambda _: make_menu_label("AAC/M4B bitrate", state.prefs.aac_bitrate, AAC_BITRATE_DEFAULT),
+                    lambda _, __: OptionsMenu.aac_bitrate_menu(state),
                     superlabel="Options"
                 )
             )
@@ -172,24 +168,6 @@ class ConcatMenu:
             return items
 
         MenuUtil.menu(state, make_concat_menu_heading, make_items, subheading=make_output_files_subheading)
-
-    @staticmethod
-    def file_type_menu(state: State) -> None:
-
-        def on_select(value: ExportType) -> None:
-            state.project.export_type = value
-            state.project.save()
-            print_feedback(f"File type set to: {value.label}")
-
-        MenuUtil.options_menu(
-            state=state,
-            heading_text="File type",
-            labels=[item.label for item in list(ExportType)],
-            values=[item for item in list(ExportType)],
-            current_value=state.project.export_type,
-            default_value=list(ExportType)[0],
-            on_select=on_select
-        )
 
     @staticmethod
     def prosody_modulation_menu(state: State) -> None:
@@ -583,7 +561,7 @@ def ask_output_indices_and_make(state: State) -> None:
         ask.ask_error("Requires generated audio")
         return
 
-    type_string = "AAC/M4B" if state.project.export_type == ExportType.AAC else "FLAC"
+    export_type = ExportType.AAC
 
     MenuUtil.print_screen_heading(state, "Start", subheading=make_full_output_files_subheading)
 
@@ -600,7 +578,7 @@ def ask_output_indices_and_make(state: State) -> None:
         bookmark_indices = []
 
         noun = make_noun('file', 'files', len(output_indices))
-        s = f"Will create the following {type_string} {noun}:"
+        s = f"Will create the following {export_type.label} {noun}:"
         print_accent_separator(s, and_blank_line=False)
 
         strings = make_output_range_info_strings(infos, output_indices)
@@ -623,7 +601,7 @@ def ask_output_indices_and_make(state: State) -> None:
             bookmark_indices = []
 
         info = OutputRangeInfo.make_single_info(state.project)
-        s = f"Will create a single {type_string} file:"
+        s = f"Will create a single {export_type.label} file:"
         print_accent_separator(s, and_blank_line=False)
         s = f"    All lines "
         s += f"({info.num_files_exist}/{info.num_segments} generated){COL_DEFAULT}"
@@ -638,7 +616,8 @@ def ask_output_indices_and_make(state: State) -> None:
     ConcatUtil.make_files(
         state=state,
         file_cut_indices=output_indices,
-        bookmark_indices=bookmark_indices
+        bookmark_indices=bookmark_indices,
+        export_type=export_type,
     )
 
 def ask_output_indices(infos: list[OutputRangeInfo], prefill: str = "") -> tuple[list[int], str] | None:

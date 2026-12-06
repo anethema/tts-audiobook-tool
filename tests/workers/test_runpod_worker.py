@@ -3,11 +3,13 @@ import base64
 from dataclasses import asdict, replace
 import gzip
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
+import av
 import numpy as np
 import pytest
 
@@ -26,6 +28,8 @@ from tts_audiobook_tool.generation_events import BookRenderTelemetry
 from tts_audiobook_tool.model_worker_protocol import GenerationFinished, GenerationTerminalStatus
 from tts_audiobook_tool.project_support.segment_transcript_util import SegmentTranscriptUtil
 from tts_audiobook_tool.project_support.sound_segment_util import SoundSegmentUtil
+from tts_audiobook_tool.sound.aac_checkpoint import AacTakeProfile
+from tts_audiobook_tool.sound.sound_file_util import SoundFileUtil
 from tts_audiobook_tool.tts_models.tts_model_type import TtsModelType
 from tts_audiobook_tool.web_render import RenderVoice
 
@@ -67,9 +71,9 @@ def test_snapshot_checks_digest_and_immutable_identity(submit):
         submit("render", snapshot="d" * 32, sha256=sha256, token="c" * 32, indices=[0])
 
 
-@pytest.mark.parametrize("checkpoint_format, suffix", [("flac", ".flac"), ("aac", ".m4a")])
+@pytest.mark.parametrize("legacy_first_take", [False, True])
 @pytest.mark.no_ffmpeg_exe
-def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, checkpoint_format, suffix):
+def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, legacy_first_take):
     cue = DeliveryCue("Quietly and with conviction", before="sighs")
     model_id = "breeze_tts_2_local"
     reader = RenderVoice(name="Narrator", instructions="Steady pace")
@@ -90,7 +94,7 @@ def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, c
         "book": book_to_project_text_json_dict(book), "language_code": "en", "voices": voices,
         "voice_labels": ["Narrator", "Listener"], "validate_audio": True, "batch_size": 2,
         "references": {"clip": {"name": "reference.wav", "data": "YXVkaW8="}},
-        "runtime_settings": {"checkpoint_format": checkpoint_format, "aac_bitrate": "64k"},
+        "runtime_settings": {"checkpoint_format": "flac" if legacy_first_take else "aac", "aac_bitrate": "64k"},
     })
     monkeypatch.setattr(runpod_worker, "_require_cuda", lambda *_: "Test GPU")
     monkeypatch.setattr(runpod_worker, "COLLECT_CHUNK_BYTES", 256)
@@ -116,17 +120,23 @@ def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, c
         assert Path(settings[1].reference_path).read_bytes() == b"audio"
         assert options["selected"] == {0, 1} and not options["auto_concat"]
         assert options["runtime_settings"].whisper_device == "cuda_float16"
+        assert options["runtime_settings"].aac_bitrate == "64k"
         segments = work / PROJECT_SOUND_SEGMENTS_SUBDIR
         assert segments.is_symlink()
-        def take_path(index):
+        def take_path(index, suffix=".m4a"):
             text_hash = SoundSegmentUtil.calc_segment_hash(index, prepared.phrase_groups[index].text)
             return segments / f"[{index + 1:05d}] [{text_hash}] [breeze] [none] line{suffix}"
 
         for index in sorted(options["selected"] - generated.keys()):
-            audio = take_path(index)
+            audio = take_path(index, ".flac" if legacy_first_take and index == 0 else ".m4a")
             assert not audio.exists()
             timing = transcript if index == 0 else replace(transcript, index_1b=2, source="He paused.")
-            assert write_checkpoint(audio, clip, timing, "64k") == ""
+            if audio.suffix == ".flac":
+                # Simulate a durable pair left by an older worker.
+                assert SoundFileUtil.save_flac(clip, str(audio)) == ""
+                assert SegmentTranscriptUtil.save(audio.with_suffix(".json"), timing) == ""
+            else:
+                assert write_checkpoint(audio, clip, timing, "64k") == ""
             generated[index] = audio.resolve()
             if index == 0:
                 assert write_checkpoint(take_path(1), clip, None, "64k") == ""
@@ -160,6 +170,7 @@ def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, c
     assert result["benchmark"]["audio_seconds"] > 0.8
     assert result["benchmark"]["synthesis_speed_multiplier"] == 2.5
     assert generated[0].read_bytes() == first_bytes
+    assert generated[1].suffix == ".m4a"
     quarantined = generated[0].parent.parent.glob("incomplete/*/*")
     assert any(path.name == generated[1].name for path in quarantined)
 
@@ -215,13 +226,18 @@ def test_native_renderer_reuses_durable_takes_without_persisting_the_project(sub
     request = {
         "token": "a" * 32, "indices": [0], "voices": [{}], "language_code": "en",
         "validate_audio": False, "book": book_to_project_text_json_dict(book),
+        "runtime_settings": {"checkpoint_format": "flac", "aac_bitrate": "64k"},
     }
     assert submit("render", **request)["completed"] == [0]
     assert len(workspaces) == 1 and not workspaces[0].exists()
     assert submit("render", **request)["completed"] == [0]
     assert len(workspaces) == 1
     result = submit("collect", token=request["token"], indices=[0])
-    assert base64.b64decode(result["data"]).startswith(b"fLaC")
+    assert result["files"][0]["name"].endswith(".m4a")
+    with av.open(BytesIO(base64.b64decode(result["data"]))) as container:
+        assert container.streams.audio[0].codec_context.name == "aac"
+        profile = AacTakeProfile.from_tags(container.metadata)
+        assert profile is not None and profile.bitrate == 64_000
 
 
 def test_handler_cancellation_signals_render(monkeypatch):

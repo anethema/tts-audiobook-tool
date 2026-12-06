@@ -4,12 +4,16 @@ from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 import math
+import os
 from pathlib import Path
+from struct import error as StructError
 from threading import Event
 from typing import NamedTuple, TypeVar
 
 import psutil
 import soundfile
+from mutagen import MutagenError
+from mutagen.mp4 import MP4
 
 from tts_audiobook_tool.assembly_resources import initialize_assembly_worker
 from tts_audiobook_tool.constants import APP_SAMPLE_RATE
@@ -28,34 +32,47 @@ def _preparation_budget(workers: int) -> int:
         return min(ceiling, 256 * _MIB)
 
 
-class FlacPreparation(NamedTuple):
+class ClipPreparation(NamedTuple):
     duration: float
     bytes_needed: int
 
 
-def inspect_flac_preparation(path: str, min_sentence_silence: float) -> FlacPreparation | None:
-    """Estimate peak working memory from FLAC frames, before decoding.
+def inspect_clip_preparation(path: str, min_sentence_silence: float) -> ClipPreparation | None:
+    """Estimate peak working memory from audio headers, before decoding.
 
     Reserve for the input channels, resampling and DSP scratch arrays, including
     the float64 lookahead limiter. Sentence-gap edits can grow a clip, with at
     most one insertion per non-overlapping quiet run.
     """
-    if Path(path).suffix.lower() != ".flac":
-        return None
+    suffix = Path(path).suffix.lower()
+    packet_bytes = 0
     try:
-        info = soundfile.info(path)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    if info.format != "FLAC" or info.frames <= 0 or info.samplerate <= 0:
+        if suffix == ".flac":
+            flac = soundfile.info(path)
+            if flac.format != "FLAC" or flac.frames <= 0 or flac.samplerate <= 0:
+                return None
+            frames, rate, channels = flac.frames, flac.samplerate, flac.channels
+        elif suffix == ".m4a":
+            # MP4's stream header provides the duration without demuxing or decoding packets.
+            with open(path, "rb") as source:
+                mp4 = MP4(source).info
+                if not math.isfinite(mp4.length) or mp4.length <= 0 or mp4.sample_rate <= 0 or mp4.channels <= 0:
+                    return None
+                frames, rate, channels = math.ceil(mp4.length * mp4.sample_rate), mp4.sample_rate, mp4.channels
+                packet_bytes = 2 * os.fstat(source.fileno()).st_size
+        else:
+            return None
+    except (OSError, RuntimeError, ValueError, MutagenError, StructError, OverflowError):
         return None
     growth = max(1.0, min_sentence_silence / SentenceGapUtil.DEFAULT_PARAMS.min_run_s)
-    output_frames = info.frames * APP_SAMPLE_RATE / info.samplerate * growth
+    duration = frames / rate
+    output_frames = duration * APP_SAMPLE_RATE * growth
     if not math.isfinite(output_frames):
         return None
-    input_bytes = info.frames * (info.channels + 2) * 4
-    return FlacPreparation(
-        duration=info.frames / info.samplerate,
-        bytes_needed=_MIB // 2 + input_bytes + math.ceil(output_frames) * 144,
+    input_bytes = frames * (channels + 2) * 4
+    return ClipPreparation(
+        duration=duration,
+        bytes_needed=_MIB // 2 + input_bytes + packet_bytes + math.ceil(output_frames) * 144,
     )
 
 

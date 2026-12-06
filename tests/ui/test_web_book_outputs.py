@@ -1,6 +1,7 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
+import json
 from pathlib import Path
 
 from filelock import FileLock
@@ -9,7 +10,7 @@ import pytest
 import soundfile
 
 from tts_audiobook_tool import web_book_outputs
-from tts_audiobook_tool.app_types import Book, BookSection, ExportType, NormalizationType
+from tts_audiobook_tool.app_types import Book, BookSection, ExportType, NormalizationType, Sound
 from tts_audiobook_tool.app_types.app_metadata import AppMetadata
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
 from tts_audiobook_tool.l import L
@@ -17,7 +18,9 @@ from tts_audiobook_tool.project import Project
 from tts_audiobook_tool.project_support.project_text_io_util import ProjectTextIOUtil
 from tts_audiobook_tool.project_support.sound_segment_util import SoundSegmentUtil, get_segment_stt_info_path
 from tts_audiobook_tool.reason_pauses import ReasonPauseTypes
+from tts_audiobook_tool.sound.sound_file_util import SoundFileUtil
 from tts_audiobook_tool.web_backend import BookSession
+from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettings
 
 
 RUN_ID = "a" * 64
@@ -274,9 +277,10 @@ def test_panel_opens_reader_for_each_split_part(rendered_book, monkeypatch, tmp_
 
     from tts_audiobook_tool import web_book_output_panel
 
-    session, directory, _ = rendered_book
+    session, directory, preferred = rendered_book
     with web_book_outputs._open_render_project(directory) as project:
         export_dir = Path(project.concat_path) / "export-two"
+        preferred_path = Path(project.sound_segments_path) / preferred
     export_dir.mkdir(parents=True)
     outputs = []
     for number, (first, last) in enumerate(((1, 2), (3, 3)), start=1):
@@ -289,6 +293,8 @@ def test_panel_opens_reader_for_each_split_part(rendered_book, monkeypatch, tmp_
         assert run_id == RUN_ID
         assert options["cut_lines"] == (3,)
         assert options["bookmarks"] is None
+        assert options["options"].export_type is ExportType.AAC
+        assert options["options"].aac_bitrate == "64k"
         return tuple(outputs)
 
     async def exercise():
@@ -304,8 +310,19 @@ def test_panel_opens_reader_for_each_split_part(rendered_book, monkeypatch, tmp_
             return next(fn for fn in app.fns.values() if fn.name == name)
 
         await app.process_api(find("find_renderings"), [None, None], state, request=request)
+        select = find("select_rendering")
+        selected = await app.process_api(select, [None, RUN_ID], state, request=request)
+        assert selected["data"][-1] == "128k"
+        marker = directory / "audiobook.abr.bitrate.json"
+        data, rate = soundfile.read(preferred_path, dtype="float32")
+        assert not SoundFileUtil.save_aac(Sound(data, rate), str(preferred_path.with_suffix(".m4a")), "64k")
+        selected = await app.process_api(select, [None, RUN_ID], state, request=request)
+        assert selected["data"][-1] == "64k"
+        marker.write_text(json.dumps({"bitrate": "96k"}), encoding="utf-8")
+        with_stamp = await app.process_api(select, [None, RUN_ID], state, request=request)
+        assert with_stamp["data"][-1] == "96k"
         export = find("make_export")
-        supplied = {"Rendering": RUN_ID, "Split before lines": "3"}
+        supplied = {"Rendering": RUN_ID, "Split before lines": "3", "AAC bitrate": selected["data"][-1]}
         values = [supplied.get(getattr(component, "label", None), component.value) for component in export.inputs]
         done = (await app.process_api(export, values, state, request=request))["data"]
         assert done[2]["value"] == outputs[0].export_id
@@ -319,6 +336,7 @@ def test_panel_opens_reader_for_each_split_part(rendered_book, monkeypatch, tmp_
 
     monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "downloads"))
     monkeypatch.setattr(web_book_output_panel, "export_book_audio_parts", fake_export)
+    monkeypatch.setattr(web_book_output_panel, "load_runtime_settings", lambda: WebRuntimeSettings(aac_bitrate="128k"))
     asyncio.run(exercise())
 
 
@@ -333,3 +351,4 @@ def test_panel_registers_review_and_export_callbacks():
     assert {"find_renderings", "read_line", "play_take", "make_export", "open_export"} <= callbacks
     labels = {component["props"].get("label") for component in app.config["components"]}
     assert {"Bookmark lines", "Split before lines", "Split at saved section boundaries and file split points"} <= labels
+    assert "AAC bitrate" in labels and "File type" not in labels

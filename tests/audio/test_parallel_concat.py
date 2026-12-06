@@ -1,5 +1,6 @@
 from pathlib import Path
 from threading import Barrier, Event, get_ident
+from types import SimpleNamespace
 
 import av
 import numpy as np
@@ -7,25 +8,33 @@ import pytest
 import soundfile
 
 from tts_audiobook_tool import concat_util
-from tts_audiobook_tool.app_types import HighShelfEq, NormalizationType, RoomReverb, RoomReverbStereo
+from tts_audiobook_tool.app_types import HighShelfEq, NormalizationType, RoomReverb, RoomReverbStereo, Sound
 from tts_audiobook_tool.app_types.phrase import Phrase, Reason
 from tts_audiobook_tool.concat_util import ConcatRenderResult, ConcatUtil
 from tts_audiobook_tool.reason_pauses import ReasonPauseTypes
 from tts_audiobook_tool.sound import assembly_preparation, audio_writers
+from tts_audiobook_tool.sound.aac_packet_export import AacPacketExport
+from tts_audiobook_tool.sound.sound_file_util import SoundFileUtil
 from tts_audiobook_tool.sound.sound_pipeline import SoundPipeline
 
 
 @pytest.mark.no_ffmpeg_exe
-def test_native_parallel_preparation_preserves_timing_and_stereo_mix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", [".flac", ".m4a"])
+def test_native_parallel_preparation_preserves_timing_and_stereo_mix(tmp_path, monkeypatch, suffix):
     sample_rate = 24_000
     time = np.arange(sample_rate // 2) / sample_rate
     clips = []
     for index in range(3):
-        clip = tmp_path / f"segment {index}.flac"
+        clip = tmp_path / f"segment {index}{suffix}"
         voice = (0.4 * np.sin(2 * np.pi * (150 + 90 * index) * time)).astype(np.float32)
-        soundfile.write(clip, np.concatenate([
-            np.zeros(sample_rate // 5), voice, np.zeros(sample_rate // 2), voice, np.zeros(sample_rate // 6),
-        ]), sample_rate, format="FLAC")
+        data = np.concatenate([
+            np.zeros(sample_rate // 5, np.float32), voice, np.zeros(sample_rate // 2, np.float32),
+            voice, np.zeros(sample_rate // 6, np.float32),
+        ])
+        if suffix == ".m4a":
+            assert SoundFileUtil.save_aac(Sound(data, sample_rate), str(clip), "96k") == ""
+        else:
+            soundfile.write(clip, data, sample_rate, format="FLAC")
         clips.append((Phrase(f"Segment {index}.", Reason.SENTENCE), str(clip)))
     clips.insert(1, (Phrase("Unavailable audio.", Reason.SENTENCE), ""))
 
@@ -98,14 +107,20 @@ def test_preparation_drains_before_running_an_oversize_clip(monkeypatch):
 
 
 @pytest.mark.no_ffmpeg_exe
-def test_native_m4b_shares_available_cpus_with_aac(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "available_cpus, available_gib, clip_count, expected_preparation, expected_aac",
+    [(4, 8, 2, 1, 2), (32, 8, 20, 19, 12), (32, 2, 2, 2, 4)],
+)
+def test_native_m4b_shares_available_cpus_with_aac(
+    tmp_path, monkeypatch, available_cpus, available_gib, clip_count, expected_preparation, expected_aac,
+):
     sample_rate = 48_000
     time = np.arange(sample_rate) / sample_rate
     source = tmp_path / "segment.flac"
     soundfile.write(source, 0.4 * np.sin(2 * np.pi * 150 * time), sample_rate, format="FLAC")
     phrases_and_paths = [
         (Phrase("First.", Reason.SECTION_BREAK), str(source)),
-        (Phrase("Second.", Reason.SENTENCE), str(source)),
+        *[(Phrase("Following.", Reason.SENTENCE), str(source)) for _ in range(clip_count - 1)],
     ]
     prep_worker_counts = []
     writer_options = []
@@ -120,9 +135,16 @@ def test_native_m4b_shares_available_cpus_with_aac(tmp_path, monkeypatch):
         writer_options.append(kwargs)
         return original_open_writer(*args, **kwargs)
 
-    monkeypatch.setattr(concat_util, "assembly_cpu_count", lambda: 4)
+    monkeypatch.setattr(concat_util, "assembly_cpu_count", lambda: available_cpus)
+    monkeypatch.setattr(concat_util.psutil, "virtual_memory", lambda: SimpleNamespace(available=available_gib * 1024**3))
     monkeypatch.setattr(concat_util, "_MIN_PARALLEL_AAC_CLIPS", 2)
     monkeypatch.setattr(concat_util, "_MIN_PARALLEL_AAC_SECONDS", 1.5)
+    if available_cpus == 32:
+        # Model book-length input without encoding minutes of fixture audio.
+        monkeypatch.setattr(
+            concat_util, "inspect_clip_preparation",
+            lambda *_args: assembly_preparation.ClipPreparation(duration=400.0, bytes_needed=8 * 1024**2),
+        )
     monkeypatch.setattr(concat_util, "prepare_in_order", prepare_in_order)
     monkeypatch.setattr(audio_writers, "open_writer", open_writer)
     destination = tmp_path / "export.m4b"
@@ -138,11 +160,65 @@ def test_native_m4b_shares_available_cpus_with_aac(tmp_path, monkeypatch):
     )
 
     assert isinstance(result, ConcatRenderResult)
-    assert prep_worker_counts == [1]
-    assert [kwargs.get("aac_workers") for kwargs in writer_options] == [2]
+    assert prep_worker_counts == [expected_preparation]
+    assert [kwargs.get("aac_workers") for kwargs in writer_options] == [expected_aac]
     with av.open(str(destination)) as container:
         chapters = container.chapters()
         assert [chapter["metadata"]["title"] for chapter in chapters] == ["First.", "Second."]
         assert float(chapters[1]["start"] * chapters[1]["time_base"]) == pytest.approx(
             result.durations[0], abs=1 / sample_rate,
         )
+
+
+@pytest.mark.no_ffmpeg_exe
+def test_packet_export_reads_takes_once_and_preserves_serial_audio(tmp_path, monkeypatch):
+    sample_rate = 48_000
+    time = np.arange(sample_rate) / sample_rate
+    pairs = []
+    for index in range(4):
+        source = tmp_path / f"take {index}.m4a"
+        data = (0.2 * np.sin(2 * np.pi * (190 + 50 * index) * time)).astype(np.float32)
+        clip = Sound(data, sample_rate)
+        bitrate = "64k" if index == 1 else "96k"
+        assert SoundFileUtil.save_aac(clip, str(source), bitrate) == ""
+        pairs.append((Phrase(f"Line {index}.", Reason.SENTENCE), str(source)))
+
+    options = dict(
+        phrases_and_paths=pairs, use_break_sound_effect=False, high_shelf=HighShelfEq.DISABLED,
+        reason_pauses=ReasonPauseTypes.NORMAL.value, print_progress=False,
+        aac_bitrate="96k", loudness=NormalizationType.DEFAULT.value,
+    )
+    serial_path = tmp_path / "serial.m4b"
+    serial = ConcatUtil.concatenate_sound_segments(str(serial_path), **options, _preparation_workers=1)
+    assert isinstance(serial, ConcatRenderResult)
+
+    original_read = AacPacketExport.read_take
+    original_render = SoundPipeline.make_concat_rendered_sound_segment
+    owner = get_ident()
+    reads = []
+    decoded = []
+
+    def read_take(self, path, loudness, volume_db):
+        assert get_ident() == owner
+        reads.append(path)
+        return original_read(self, path, loudness, volume_db)
+
+    def render(phrase, path, *args, **kwargs):
+        decoded.append(path)
+        return original_render(phrase, path, *args, **kwargs)
+
+    def unexpected_header_inspection(*_args):
+        pytest.fail("Packet export re-read a clip's header for preparation")
+
+    monkeypatch.setattr(concat_util, "_MIN_PARALLEL_AAC_CLIPS", 4)
+    monkeypatch.setattr(concat_util, "assembly_cpu_count", lambda: 6)
+    monkeypatch.setattr(concat_util, "inspect_clip_preparation", unexpected_header_inspection)
+    monkeypatch.setattr(AacPacketExport, "read_take", read_take)
+    monkeypatch.setattr(SoundPipeline, "make_concat_rendered_sound_segment", staticmethod(render))
+    parallel_path = tmp_path / "parallel.m4b"
+    parallel = ConcatUtil.concatenate_sound_segments(str(parallel_path), **options)
+
+    assert reads == [path for _, path in pairs]
+    assert decoded == [pairs[1][1]]
+    assert parallel == serial
+    assert parallel_path.read_bytes() == serial_path.read_bytes()

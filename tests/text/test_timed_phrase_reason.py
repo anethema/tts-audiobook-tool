@@ -98,6 +98,7 @@ def test_saved_sidecar_file_records_a_reason_for_every_timed_phrase(tmp_path) ->
     from tts_audiobook_tool.app_types import ConcreteWord, Sound, Strictness
     from tts_audiobook_tool.app_types.phrase import PhraseGroup
     from tts_audiobook_tool.generate_util import GenerateUtil
+    from tts_audiobook_tool.prefs import Prefs
     from tts_audiobook_tool.project import Project
     from tts_audiobook_tool.project_support.segment_transcript_util import SegmentTranscriptUtil
     from tts_audiobook_tool.validator import Validator
@@ -115,7 +116,7 @@ def test_saved_sidecar_file_records_a_reason_for_every_timed_phrase(tmp_path) ->
         result = Validator.validate(sound, group.text, words, "en", Strictness.MODERATE)
 
     err, sound_path = GenerateUtil.save_sound_and_timing_json(
-        state=SimpleNamespace(project=project),  # type: ignore[arg-type]
+        state=SimpleNamespace(project=project, prefs=Prefs()),  # type: ignore[arg-type]
         phrase_group=group, index=0, validation_result=result, is_real_time=False,
         voice_tag="v", dir_path=str(tmp_path),
     )

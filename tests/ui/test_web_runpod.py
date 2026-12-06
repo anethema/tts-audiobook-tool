@@ -17,11 +17,14 @@ from tts_audiobook_tool import runpod_worker, web_runpod, web_runpod_client
 from tts_audiobook_tool.app_types import Book, BookSection
 from tts_audiobook_tool.app_types.app_metadata import AppMetadata
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
+from tts_audiobook_tool.constants import AAC_BITRATE_DEFAULT, AAC_BITRATES
 from tts_audiobook_tool.l import L
 from tts_audiobook_tool.project_support.sound_segment_util import SoundSegmentUtil
 from tts_audiobook_tool.web_backend import BookSession
 from tts_audiobook_tool.web_render import RenderVoice
 from tts_audiobook_tool.web_runpod_client import RunpodClient, RunpodError
+from tts_audiobook_tool.web_runpod_manifest import manifest
+from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettings
 
 
 @pytest.fixture
@@ -101,16 +104,32 @@ CAST = {"NARRATOR": RenderVoice(instructions="calm voice")}
 def test_expired_run_is_collected_and_assembled_locally(queue, monkeypatch):
     session, fake = queue
     monkeypatch.setattr(runpod_worker, "COLLECT_BATCH_CHUNK_BYTES", 4096)
-    web_runpod.start_runpod_render(session, CAST, **AUTH)
+    bitrate = next(value for value in AAC_BITRATES if value != AAC_BITRATE_DEFAULT)
+    runtime = WebRuntimeSettings(aac_bitrate=bitrate)
+    saved_status = web_runpod.start_runpod_render(session, CAST, runtime_settings=runtime, **AUTH)
     assert len(fake.submissions) == 1
+    inputs, _ = runpod_worker._snapshot(fake.submissions[0], runpod_worker._volume())
+    assert inputs["runtime_settings"]["checkpoint_format"] == "aac"
+    assert inputs["runtime_settings"]["aac_bitrate"] == bitrate
+
+    with manifest(session, write=True) as db, db:
+        row = db.execute("SELECT id,config FROM plans").fetchone()
+        config = json.loads(row["config"])
+        config["runtime"]["checkpoint_format"] = "flac"
+        db.execute("UPDATE plans SET config=? WHERE id=?", (json.dumps(config), row["id"]))
+    assert web_runpod.start_runpod_render(session, CAST, runtime_settings=runtime, **AUTH) == saved_status
+    assert len(fake.submissions) == 1
+
     status, output = web_runpod.refresh_runpod_render(session, **AUTH)
     assert "2/2" in status
     assert Path(output).stat().st_size > 1000
     assert AppMetadata.load_from_file(output).title == "A book"
+    stamp = json.loads(Path(output).with_suffix(".bitrate.json").read_text(encoding="utf-8"))
+    assert stamp["bitrate"] == bitrate
     assert fake.calls.count("collect") > 1
     assert fake.calls.count("stage") == 1
     assert not web_runpod.runpod_render_active(session)
-    web_runpod.start_runpod_render(session, CAST, **AUTH)
+    web_runpod.start_runpod_render(session, CAST, runtime_settings=runtime, **AUTH)
     assert len(fake.submissions) == 1
     assert web_runpod.refresh_runpod_render(session, **AUTH)[1] == output
     assert AUTH["api_key"].encode() not in (Path(session.project_dir) / ".runpod" / "jobs.sqlite3").read_bytes()

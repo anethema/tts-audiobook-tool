@@ -109,18 +109,16 @@ def write_checkpoint(
     transcript: SegmentTranscriptData | None,
     aac_bitrate: str,
 ) -> str:
-    """Write a new take and publish the optional JSON before its audio name."""
-    suffix = path.suffix
+    """Write a new AAC take and publish the optional JSON before its audio name."""
+    if path.suffix != ".m4a":
+        return "Audiobook takes must use the .m4a extension"
     temporary_stem = path.parent / f".checkpoint-{uuid4().hex}"
-    temp_sound = temporary_stem.with_suffix(suffix)
+    temp_sound = temporary_stem.with_suffix(".m4a")
     temp_sidecar = temporary_stem.with_suffix(".json")
     sidecar = get_segment_stt_info_path(path)
     published_audio = published_sidecar = False
     try:
-        if suffix == ".m4a":
-            error = SoundFileUtil.save_aac(sound, str(temp_sound), aac_bitrate)
-        else:
-            error = SoundFileUtil.save_flac(sound, str(temp_sound))
+        error = SoundFileUtil.save_aac(sound, str(temp_sound), aac_bitrate)
         if error:
             return error
         _sync_file(temp_sound)

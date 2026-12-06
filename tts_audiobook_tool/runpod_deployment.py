@@ -18,9 +18,14 @@ _ENTRYPOINT = (
     "/usr/bin/python3.12", "-I", "-u", "-c",
     "import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))",
 )
+# These three bootstraps shared one source snapshot. Keep their source pin
+# independent of the current release so existing endpoints can be upgraded.
+_LEGACY_SOURCE_COMMIT = "11cf75e1f121f87f1b9a408c50fe92dda3913812"
+_LEGACY_SOURCE_HASH = "fcf5a08ea3183418a84eb5a520b314dd32f222fce348758ecb6e871cbd823ad0"
 _LEGACY_NATIVE_RELEASE = "a9f883a9de726fcb9287ee4c115bf67ad867aea370e5516f02f97cf14f0018c6"
 _LEGACY_SHARED_INSTALL_RELEASE = "9e4b4c30589a56da6f35ab27b1449462c31d1f381880edd31fe2ef7fc080014e"
-_MAX_LEGACY_BOOTSTRAP_BYTES = 8192
+_LEGACY_LOCAL_RUNTIME_RELEASE = "c890412a056374383523f39c31897080a2374d90ecadd2a4732268016c3dcfb6"
+_MAX_LEGACY_BOOTSTRAP_BYTES = 16384
 
 
 @cache
@@ -88,9 +93,10 @@ def matches_legacy_worker_release(endpoint: dict[str, Any]) -> bool:
     if entrypoint != list(_ENTRYPOINT) or len(cmd) != 4 or not all(isinstance(arg, str) for arg in cmd):
         return False
     encoded, commit, source_hash, release = cmd
-    if (commit != _SOURCE_COMMIT or source_hash != _SOURCE_HASH
+    if (commit != _LEGACY_SOURCE_COMMIT or source_hash != _LEGACY_SOURCE_HASH
             or release != env.get("AUDIOBOOK_WORKER_RELEASE")
-            or release not in (_LEGACY_NATIVE_RELEASE, _LEGACY_SHARED_INSTALL_RELEASE)
+            or release not in (_LEGACY_NATIVE_RELEASE, _LEGACY_SHARED_INSTALL_RELEASE, _LEGACY_LOCAL_RUNTIME_RELEASE)
+            or release == _worker_command()[-1]
             or len(encoded) > 2 * _MAX_LEGACY_BOOTSTRAP_BYTES):
         return False
     try:

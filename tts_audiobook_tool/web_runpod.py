@@ -223,7 +223,9 @@ def start_runpod_render(
     with manifest(session, write=True) as db:
         previous = latest(db)
         if previous and previous["phase"] in _ACTIVE | {"incomplete", "stopping", "awaiting receipt"}:
-            if previous["phase"] in _ACTIVE and all(config[k] == previous[k] for k in config):
+            if (previous["phase"] in _ACTIVE
+                    and all(config[k] == previous[k] for k in config if k != "runtime")
+                    and WebRuntimeSettings(**previous["runtime"]) == runtime):
                 _notify(db, previous, on_telemetry)
                 return describe(db, previous)
             raise RunpodError("Resume or cancel the saved Runpod render before starting another.")
@@ -241,9 +243,11 @@ def start_runpod_render(
             with _collection_storage(client, api_key) as storage:
                 if storage is not None:
                     storage.check_access(cancel_event=cancel_event)
+            # Deployed workers can still require this field to select AAC.
+            worker_runtime = {**config["runtime"], "checkpoint_format": "aac"}
             settings = {"language_code": language, "validate_audio": validate_audio, "batch_size": batch_size,
                         "model_options": options, "word_substitutions": session.word_substitutions,
-                        "strictness": strictness, "max_retries": max_retries, "runtime_settings": asdict(runtime)}
+                        "strictness": strictness, "max_retries": max_retries, "runtime_settings": worker_runtime}
             packed = _wire_snapshot(book, references, labels, settings)
             digest = hashlib.sha256(packed).hexdigest()
             safe_child(root(session), f"{snapshot}.gz").write_bytes(packed)

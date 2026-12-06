@@ -24,6 +24,15 @@ from project_settings_test_support import set_setting
 PATH_WARNING_MARKER = "portable form"
 
 
+def test_legacy_checkpoint_format_loads_and_resaves_for_older_workers() -> None:
+    legacy = {"checkpoint_format": "flac"}
+    ProjectSerializationUtil.normalize_loaded_project_dict(legacy)
+
+    assert "checkpoint_format" not in legacy
+    project = Project.model_validate(legacy)
+    assert ProjectSerializationUtil.to_project_json_dict(project)["checkpoint_format"] == "aac"
+
+
 def path_warnings(warnings: list[str]) -> list[str]:
     """Only the warnings raised for rewritten paths; the load pass reports others."""
     return [warning for warning in warnings if PATH_WARNING_MARKER in warning]

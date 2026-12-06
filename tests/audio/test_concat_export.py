@@ -204,7 +204,11 @@ def test_make_file_end_to_end_m4b(out_dir: Path, checkpoint_suffix: str) -> None
     from no_ffmpeg_guard import no_ffmpeg_exe
 
     project = project_with_two_sections()
-    project.export_type = ExportType.AAC
+    assert project.export_type is ExportType.AAC
+    export_type = None
+    if checkpoint_suffix == ".flac":
+        project.export_type = ExportType.FLAC
+        export_type = ExportType.AAC
     segment_paths = []
     for i, seconds in enumerate(SEGMENT_SECONDS):
         if not seconds:
@@ -224,7 +228,9 @@ def test_make_file_end_to_end_m4b(out_dir: Path, checkpoint_suffix: str) -> None
             patch.object(ProjectTextIOUtil, "load_raw_text", side_effect=AssertionError("Raw text is not exported")), \
             patch.object(ConcatUtil, "make_phrases_and_paths", return_value=pairs), \
             patch("tts_audiobook_tool.concat_util.DEV", False):
-        final_path, error = ConcatUtil.make_file(cast(State, state), 0, len(TITLES) - 1, [], stem, use_upsampler=False)
+        final_path, error = ConcatUtil.make_file(
+            cast(State, state), 0, len(TITLES) - 1, [], stem, use_upsampler=False, export_type=export_type,
+        )
 
     assert error == ""
     assert final_path == stem + ".abr.m4b"
@@ -233,6 +239,9 @@ def test_make_file_end_to_end_m4b(out_dir: Path, checkpoint_suffix: str) -> None
     assert structure.faststart and structure.has_chpl and structure.chapter_track_handlers == ["text"]
     meta = AppMetadata.load_from_mp4(final_path)
     assert meta is not None
+    assert meta.project_snapshot["export_type"] == ExportType.AAC.id
+    if checkpoint_suffix == ".flac":
+        assert project.export_type is ExportType.FLAC
     with av.open(final_path) as container:
         assert container.duration is not None
         chapters = [(c["metadata"]["title"], float(c["start"] * c["time_base"])) for c in container.chapters()]

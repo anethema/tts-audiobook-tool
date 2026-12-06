@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 import json
 import os
 from pathlib import Path
@@ -28,9 +28,10 @@ class WebRuntimeSettings:
     whisper_device: str | None = None
     save_generation_logs: bool = False
     aac_bitrate: str = AAC_BITRATE_DEFAULT
-    checkpoint_format: str = "flac"
+    # Older browser preferences and Runpod snapshots can still contain this key.
+    checkpoint_format: InitVar[object] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, checkpoint_format: object) -> None:
         if type(self.force_cpu) is not bool or type(self.save_generation_logs) is not bool:
             raise WebRuntimeSettingsError("Choose valid speech runtime settings.")
         if self.whisper_variant is not None and SttVariant.get_by_id(self.whisper_variant) in (None, SttVariant.DISABLED):
@@ -39,8 +40,6 @@ class WebRuntimeSettings:
             raise WebRuntimeSettingsError("Choose a supported Whisper device.")
         if self.aac_bitrate not in AAC_BITRATES:
             raise WebRuntimeSettingsError("Choose a supported AAC bitrate.")
-        if self.checkpoint_format not in ("flac", "aac"):
-            raise WebRuntimeSettingsError("Choose FLAC or AAC for new render checkpoints.")
 
     def generation_prefs(self, project_dir: str, *, validate_audio: bool) -> Prefs:
         from tts_audiobook_tool.prefs import Prefs

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 import numpy as np
+import psutil
 
 from tts_audiobook_tool import app_support
 from tts_audiobook_tool.app_support import app_hint_util
@@ -32,9 +33,9 @@ from tts_audiobook_tool.sound.aac_checkpoint import (
     PSEUDO_SILENCE_THRESHOLD_DB as CHECKPOINT_SILENCE_THRESHOLD_DB,
 )
 from tts_audiobook_tool.sound.aac_packet_export import (
-    AacPacketExport, PacketExportUnavailable, PacketTake, is_packet_copy_candidate,
+    MAX_PACKET_REBUILD_WORKERS, AacPacketExport, PacketExportUnavailable, PacketTake, is_packet_copy_candidate,
 )
-from tts_audiobook_tool.sound.assembly_preparation import FlacPreparation, inspect_flac_preparation, prepare_in_order
+from tts_audiobook_tool.sound.assembly_preparation import ClipPreparation, inspect_clip_preparation, prepare_in_order
 from tts_audiobook_tool.sound.audio_writers import AudioWriteError, AudioWriter, Chapter
 from tts_audiobook_tool.l import L
 from tts_audiobook_tool.project import Project
@@ -66,7 +67,19 @@ from tts_audiobook_tool.util import *
 
 _MIN_PARALLEL_AAC_CLIPS = 32
 _MIN_PARALLEL_AAC_SECONDS = 120.0
-_MAX_AAC_WORKERS = 4
+_AAC_MEMORY_PER_PROCESS = 512 * 1024**2
+
+
+def _process_aac_budget(cpu_budget: int) -> int:
+    """Reserve space for each child codec, its PCM input, and the app's other work."""
+    if cpu_budget < audio_writers.MIN_PROCESS_AAC_WORKERS:
+        return 0
+    try:
+        memory_budget = psutil.virtual_memory().available // _AAC_MEMORY_PER_PROCESS
+    except (OSError, psutil.Error):
+        return 0
+    workers = min(cpu_budget, memory_budget)
+    return workers if workers >= audio_writers.MIN_PROCESS_AAC_WORKERS else 0
 
 
 def _validate_sentence_gap_timings(
@@ -168,7 +181,9 @@ class ConcatUtil:
     def make_files(
         state: State,
         file_cut_indices: list[int],
-        bookmark_indices: list[int]
+        bookmark_indices: list[int],
+        *,
+        export_type: ExportType | None = None,
     ) -> None:
         """
         Creates a final, concatenated audio file for each cut point index given.
@@ -245,6 +260,7 @@ class ConcatUtil:
                 bookmark_indices=bookmark_indices,
                 stem_path=dest_stem_path,
                 use_upsampler=use_upsampler,
+                export_type=export_type,
             )
             if err:
                 printt()
@@ -304,6 +320,8 @@ class ConcatUtil:
         bookmark_indices: list[int],
         stem_path: str,
         use_upsampler: bool | None = None,
+        *,
+        export_type: ExportType | None = None,
     ) -> tuple[str, str]:
         """
         Creates final output file, full feature flow.
@@ -314,6 +332,7 @@ class ConcatUtil:
             use_upsampler: Whether to upsample concatenated segments. None uses
                 the project's setting; an explicit bool overrides it (for
                 example, after make_files resolves upsampler availability).
+            export_type: Output container. None uses the stored project setting.
 
         Prints to console along the way
         Returns successful file path, error message if any
@@ -321,7 +340,8 @@ class ConcatUtil:
 
         # Intermediate file paths etc
 
-        is_aac = (state.project.export_type == ExportType.AAC)
+        export_type = export_type or state.project.export_type
+        is_aac = (export_type == ExportType.AAC)
 
         # Loudness is leveled per segment during concatenation, so the
         # concatenated file is already in the final codec
@@ -453,6 +473,8 @@ class ConcatUtil:
             phrase_to_text_segment_start_indices=phrase_to_text_segment_start_indices,
             text_segment_count=count_app_metadata_text_segment_leaves(timed_phrases),
         )
+        project_snapshot = ProjectSerializationUtil.to_snapshot_dict(state.project)
+        project_snapshot["export_type"] = export_type.id
         app_meta = AppMetadata(
             timed_phrases=timed_phrases,
             title=state.project.book.title,
@@ -460,7 +482,7 @@ class ConcatUtil:
             raw_text="",  # Legacy field, omitted from current ABR files.
             bookmark_indices=bookmark_indices,
             has_break_audio=state.project.use_break_sound_effect,
-            project_snapshot=ProjectSerializationUtil.to_snapshot_dict(state.project),
+            project_snapshot=project_snapshot,
             sections=sections,
             type="generated",
         )
@@ -654,21 +676,38 @@ class ConcatUtil:
                          or (has_reverb and room_reverb_stereo.is_stereo)) else 1
 
         Interrupts().set("concat")
+        present_indices = [index for index, (_, path) in enumerate(phrases_and_paths) if path]
+
+        def interrupted() -> bool:
+            return Interrupts().did_interrupt
+
+        available_cpus = (
+            assembly_cpu_count()
+            if _preparation_workers is None and not use_upsampler and len(present_indices) > 1
+            else 1
+        )
         packet_export = None
+        packet_workers = 1
         if (_allow_packet_export and Path(dest_path).suffix.lower() == ".m4b"
                 and channels == 1 and not has_reverb and room_tone_db is None and not use_upsampler
                 and high_shelf == HighShelfEq.DISABLED
                 and loudness in (None, CHECKPOINT_NORMALIZATION)
                 and ConcatUtil.PSEUDO_SILENCE_MAX_SECONDS == CHECKPOINT_SILENCE_MAX_SECONDS
                 and ConcatUtil.PSEUDO_SILENCE_THRESHOLD_DB == CHECKPOINT_SILENCE_THRESHOLD_DB):
-            for (_, path), volume_db in zip(phrases_and_paths, voice_volume_dbs):
-                if Interrupts().did_interrupt:
+            if len(present_indices) >= _MIN_PARALLEL_AAC_CLIPS:
+                packet_workers = max(1, min(MAX_PACKET_REBUILD_WORKERS, available_cpus // 3))
+            for index in present_indices:
+                if interrupted():
                     Interrupts().clear()
                     return "Interrupted by user"
-                if not path or not is_take_path(path) or not is_packet_copy_candidate(path, aac_bitrate, loudness, volume_db):
+                path = phrases_and_paths[index][1]
+                if not is_take_path(path) or not is_packet_copy_candidate(path, aac_bitrate, loudness, voice_volume_dbs[index]):
                     continue
                 try:
-                    packet_export = AacPacketExport(dest_path, path, aac_bitrate, container_metadata)
+                    packet_export = AacPacketExport(
+                        dest_path, path, aac_bitrate, container_metadata, workers=packet_workers,
+                        cancel_check=interrupted,
+                    )
                     break
                 except PacketExportUnavailable as error:
                     L.d(f"Can't copy AAC takes for this export: {error}")
@@ -780,18 +819,14 @@ class ConcatUtil:
                 s = f"{time_stamp(duration_sum, with_tenth=False)} {Path(path).stem[:80]} ... "
                 print("\x1b[1G" + s, end="\033[K", flush=True)
 
-        present_indices = [index for index, (_, path) in enumerate(phrases_and_paths) if path]
-        inspected: dict[int, FlacPreparation | None] = {}
+        inspected: dict[int, ClipPreparation | None] = {}
 
-        def interrupted() -> bool:
-            return Interrupts().did_interrupt
-
-        def inspect_clip(index: int) -> FlacPreparation | None:
+        def inspect_clip(index: int) -> ClipPreparation | None:
             path = phrases_and_paths[index][1]
             sentence_silence = min_sentence_silence
             if sentence_silence > 0 and not get_segment_stt_info_path(path).exists():
                 sentence_silence = 0.0
-            return inspect_flac_preparation(path, sentence_silence)
+            return inspect_clip_preparation(path, sentence_silence)
 
         def estimate_segment_bytes(index: int) -> int | None:
             info = inspected.pop(index) if index in inspected else inspect_clip(index)
@@ -799,15 +834,21 @@ class ConcatUtil:
 
         preparation_workers = 0
         aac_workers = 1
+        # Packet reads are cheap sequential work. The packet writer owns the
+        # rebuild pool so copyable takes don't need a second header read.
         if packet_export is None and not use_upsampler:
             if _preparation_workers is None:
-                available_cpus = assembly_cpu_count()
                 # Leave one CPU for joins, spatial effects and muxing.
                 preparation_workers = available_cpus - 1
                 # Independent AAC groups need long stretches of digital silence at joins.
                 if (available_cpus >= 4 and not has_reverb and room_tone_db is None
                         and Path(dest_path).suffix.lower() == ".m4b"
                         and len(present_indices) >= _MIN_PARALLEL_AAC_CLIPS):
+                    aac_budget = min(available_cpus // 2, audio_writers.MAX_PARALLEL_AAC_WORKERS)
+                    process_budget = _process_aac_budget(aac_budget)
+                    # Probe enough source audio for two full rounds of AAC groups
+                    # before paying the startup and buffering cost of child processes.
+                    process_seconds = process_budget * 2 * audio_writers.ParallelAacWriter.TARGET_SECONDS
                     source_duration = 0.0
                     for index in present_indices:
                         if interrupted():
@@ -816,10 +857,13 @@ class ConcatUtil:
                         info = inspected[index] = inspect_clip(index)
                         if info is not None:
                             source_duration += info.duration
-                        if source_duration >= _MIN_PARALLEL_AAC_SECONDS:
-                            aac_workers = min(available_cpus // 2, _MAX_AAC_WORKERS)
-                            preparation_workers -= aac_workers
+                        if source_duration >= max(_MIN_PARALLEL_AAC_SECONDS, process_seconds):
                             break
+                    if source_duration >= _MIN_PARALLEL_AAC_SECONDS:
+                        aac_workers = min(aac_budget, audio_writers.MAX_THREADED_AAC_WORKERS)
+                        if process_budget and source_duration >= process_seconds:
+                            aac_workers = process_budget
+                        preparation_workers -= aac_workers
             elif _preparation_workers > 1:
                 preparation_workers = _preparation_workers
             preparation_workers = min(preparation_workers, len(present_indices))
@@ -935,9 +979,11 @@ class ConcatUtil:
                     if prepared.leveling is not None:
                         leveling_stats.add(prepared.leveling)
                     elif isinstance(prepared.sound, PacketTake) and loudness is not None:
-                        leveling_stats.count += 1
-                        leveling_stats.unmeasured += prepared.sound.profile.measured_lufs is None
-                        leveling_stats.clamped += prepared.sound.profile.gain_clamped
+                        leveling_stats.add_segment(
+                            prepared.sound.profile.measured_lufs,
+                            prepared.sound.profile.gain_clamped,
+                            prepared.sound.limiter_reduction_db,
+                        )
                     if pending is not None:
                         flush_pending(prepared, phrases_and_paths[index][0].text)
                     pending = (prepared, index)
@@ -1110,7 +1156,8 @@ class ConcatUtil:
             ConcatUtil.make_files(
                 state=state,
                 file_cut_indices=output_indices,
-                bookmark_indices=[]
+                bookmark_indices=[],
+                export_type=ExportType.AAC,
             )
             return
 
@@ -1122,7 +1169,8 @@ class ConcatUtil:
         ConcatUtil.make_files(
             state=state,
             file_cut_indices=[],
-            bookmark_indices=bookmark_indices
+            bookmark_indices=bookmark_indices,
+            export_type=ExportType.AAC,
         )
 
 # ---

@@ -6,13 +6,20 @@ from unittest.mock import patch
 
 import pytest
 
-from generate_files_test_support import StubValidationResult, generate_files_mock_stack, make_generate_state
+from generate_files_test_support import (
+    CompletedCheckpointWriter, StubValidationResult, generate_files_mock_stack, make_generate_state,
+)
 from tts_audiobook_tool import generate_util
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
 from tts_audiobook_tool.generate_util import GenerateUtil, TtsModelError
 from tts_audiobook_tool.generation_eta import GenerationEta
 from tts_audiobook_tool.generation_events import GenerationEvents, GenerationProgress
 from tts_audiobook_tool.state import State
+
+
+@pytest.fixture(autouse=True)
+def use_completed_checkpoint_writes(monkeypatch):
+    monkeypatch.setattr(generate_util, "CheckpointWriteQueue", CompletedCheckpointWriter)
 
 
 def run_generate_files(
@@ -22,7 +29,6 @@ def run_generate_files(
     *,
     batch_size: int = 1,
     batch_results: list[list[StubValidationResult | TtsModelError | str]] | None = None,
-    save_seconds: float = 0.0,
 ) -> tuple[list[GenerationProgress], list[tuple[int, ...]]]:
     now = 1000.0
     monkeypatch.setattr(generate_util, "monotonic", lambda: now)
@@ -38,15 +44,10 @@ def run_generate_files(
             return batch_results[i]
         return [StubValidationResult(False) for _ in indices]
 
-    def save_and_prune(*_, **__):
-        nonlocal now
-        now += save_seconds
-        return "", "saved.wav"
-
     events = []
     with (
         generate_files_mock_stack(generate_and_validate_batch, mock_save=False),
-        patch.object(GenerateUtil, "save_sound_and_timing_json", side_effect=save_and_prune),
+        patch.object(GenerateUtil, "save_sound_and_timing_json", return_value=("", "saved.m4a")),
         GenerationEvents.using_sink(events.append),
     ):
         did_interrupt = GenerateUtil.generate_files(
@@ -109,14 +110,6 @@ def test_eta_uses_text_length_for_cjk_even_without_word_bucketing(monkeypatch) -
 
     assert calls == [(0,), (1,)]
     assert 0.0 < post[0].eta_seconds < 10.0
-
-
-def test_eta_includes_synchronous_checkpoint_writes(monkeypatch) -> None:
-    state = make_generate_state(num_groups=3, max_retries=0)
-    emits, _ = run_generate_files(monkeypatch, state, [10.0] * 3, save_seconds=3.0)
-    post = [event for event in emits if not event.current_indices]
-
-    assert [event.eta_seconds for event in post] == pytest.approx([26.0, 13.0, 0.0])
 
 
 def test_error_batches_do_not_set_or_skew_generation_rate(monkeypatch) -> None:
@@ -217,7 +210,6 @@ def test_eta_accounts_for_async_checkpoint_backlog_and_final_drain(monkeypatch) 
                 yield replace(self._pending.popleft()(), elapsed=20.0)
 
     state = make_generate_state(num_groups=3, max_retries=0)
-    state.project.checkpoint_format = "aac"
     monkeypatch.setattr(generate_util, "CheckpointWriteQueue", ScriptedWriter)
 
     emits, _ = run_generate_files(monkeypatch, state, [10.0] * 3)

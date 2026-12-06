@@ -150,6 +150,8 @@ def test_ask_output_indices_and_make_prefills_and_persists_file_numbers(confirme
     ask_input.assert_called_once_with(prefill="2")
     assert save.call_count == int(confirmed)
     assert make_files.call_count == int(confirmed)
+    if confirmed:
+        assert make_files.call_args.kwargs["export_type"] is ExportType.AAC
     expected = "1, 3" if confirmed else "2"
     assert project.create_files == expected
     assert concat_menu.ProjectUtil.get_concat_files_range_string(project) == expected
@@ -337,7 +339,7 @@ def test_ask_output_indices_and_make_single_file_uses_markers_as_bookmarks_for_s
         prefs=SimpleNamespace(project_dir="/tmp"),
     )
     state.project.markers = [1, 2]
-    state.project.export_type = ExportType.AAC
+    state.project.export_type = ExportType.FLAC
     state.project.chapter_mode = SectionMarkerMode.BOOKMARKS
     state.project._sound_segments = SimpleNamespace(num_generated=lambda: 1)
     events: list[str] = []
@@ -377,7 +379,9 @@ def test_ask_output_indices_and_make_single_file_uses_markers_as_bookmarks_for_s
         state=state,
         file_cut_indices=[],
         bookmark_indices=[1, 2],
+        export_type=ExportType.AAC,
     )
+    assert state.project.export_type is ExportType.FLAC
 
 
 def test_ask_output_indices_and_make_single_file_ignores_markers_as_bookmarks_for_multiple_book_sections() -> None:
@@ -416,7 +420,25 @@ def test_ask_output_indices_and_make_single_file_ignores_markers_as_bookmarks_fo
         state=state,
         file_cut_indices=[],
         bookmark_indices=[],
+        export_type=ExportType.AAC,
     )
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_auto_concat_exports_m4b_for_legacy_projects(split: bool) -> None:
+    project = make_files_mode_project(6, {2, 4}) if split else Project.model_validate({})
+    project.export_type = ExportType.FLAC
+    state = cast(State, SimpleNamespace(project=project))
+    infos = [concat_menu.OutputRangeInfo(0, 0, 1, {}), concat_menu.OutputRangeInfo(1, 2, 3, {2: "legacy.flac"})]
+
+    with patch.object(concat_menu.OutputRangeInfo, "make_output_range_infos", return_value=infos), \
+            patch.object(concat_menu.ConcatUtil, "make_files") as make_files:
+        concat_menu.ConcatUtil.auto_concat_after_generation(state)
+
+    make_files.assert_called_once_with(
+        state=state, file_cut_indices=[1] if split else [], bookmark_indices=[], export_type=ExportType.AAC,
+    )
+    assert project.export_type is ExportType.FLAC
 
 
 # ---------------------------------------------------------------------------

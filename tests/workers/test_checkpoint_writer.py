@@ -18,7 +18,7 @@ from tts_audiobook_tool.prefs import Prefs
 from tts_audiobook_tool.project import Project
 from tts_audiobook_tool.project_support.project_util import ProjectUtil
 from tts_audiobook_tool.project_support.segment_staging_util import list_staged_segments
-from tts_audiobook_tool.project_support.sound_segment_util import get_segment_stt_info_path
+from tts_audiobook_tool.project_support.sound_segment_util import SoundSegmentUtil, get_segment_stt_info_path
 from tts_audiobook_tool.sound.sound_file_util import SoundFileUtil
 from tts_audiobook_tool.state import State
 
@@ -28,7 +28,7 @@ def aac_state(tmp_path):
     groups = [PhraseGroup([Phrase(f"Line number {i}.", Reason.SENTENCE)]) for i in range(4)]
     project = Project(
         dir_path=str(tmp_path), book=Book([BookSection(phrase_groups=groups)]),
-        checkpoint_format="aac", max_retries=0,
+        max_retries=0,
     )
     # Use real preferences and project data, with synthesis replaced per test.
     state = State.for_worker(Prefs(project_dir=str(tmp_path), stt_variant=SttVariant.DISABLED, aac_bitrate="64k"))
@@ -100,22 +100,34 @@ def test_aac_writer_overlaps_batches_drains_on_stop_and_resumes(aac_state, clip,
 
     monkeypatch.setattr(SoundFileUtil, "save_aac", save)
     project = aac_state.project
+    legacy_name = SoundSegmentUtil.make_file_name(
+        index=3, phrase_group=project.phrase_groups[3], project=project,
+        validation_result=skipped(clip), tts_model_type=project.get_tts_model_type().value,
+        is_real_time=False, voice_tag="voice", suffix=".flac",
+    )
+    legacy_path = Path(project.sound_segments_path) / legacy_name
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    assert not SoundFileUtil.save_flac(clip, str(legacy_path))
+    project.sound_segments.force_invalidate()
+    assert ProjectUtil.get_selected_indices_not_generated(project) == {0, 1, 2}
+
     with generate_files_mock_stack(generate, mock_save=False), GenerationEvents.using_sink(track):
         assert GenerateUtil.generate_files(aac_state, {0, 1, 2}, batch_size=1, is_regen=False)
 
     assert calls == [(0,), (1,)]
     assert progress[-1] == 2
-    assert project.sound_segments.get_existing_indices() == {0, 1}
-    assert ProjectUtil.get_indices_to_generate(project) == {2, 3}
+    assert project.sound_segments.get_existing_indices() == {0, 1, 3}
+    assert ProjectUtil.get_selected_indices_not_generated(project) == {2}
     project.sound_segments.force_invalidate()
-    assert project.sound_segments.get_existing_indices() == {0, 1}
+    assert project.sound_segments.get_existing_indices() == {0, 1, 3}
 
     monkeypatch.setattr(SoundFileUtil, "save_aac", real_save)
     with generate_files_mock_stack(generate, mock_save=False):
         assert not GenerateUtil.generate_files(aac_state, {2}, batch_size=1, is_regen=False)
     assert calls[-1] == (2,)
-    assert ProjectUtil.get_indices_to_generate(project) == {3}
+    assert ProjectUtil.get_selected_indices_not_generated(project) == set()
     assert len(list(Path(project.sound_segments_path).glob("*.m4a"))) == 3
+    assert legacy_path.is_file()
 
 
 @pytest.mark.no_ffmpeg_exe

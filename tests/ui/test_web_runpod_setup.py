@@ -176,7 +176,8 @@ def test_discover_network_volume_rejects_inconsistent_endpoint(runpod, change, e
 def legacy_endpoint(runpod, monkeypatch):
     template = worker_template(setup._ENDPOINT)
     source = b"# Previous worker bootstrap"
-    _, commit, source_hash, _ = template["cmd"]
+    commit = runpod_deployment._LEGACY_SOURCE_COMMIT
+    source_hash = runpod_deployment._LEGACY_SOURCE_HASH
     manifest = b"\0".join((template["image"].encode(), commit.encode(), source_hash.encode(), source))
     release = sha256(manifest).hexdigest()
     monkeypatch.setattr(runpod_deployment, "_LEGACY_NATIVE_RELEASE", release)

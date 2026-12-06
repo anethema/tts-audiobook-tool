@@ -49,14 +49,17 @@ class LevelingStats:
     max_mix_reduction_db: float = 0.0
 
     def add(self, result: LevelingResult) -> None:
+        self.add_segment(result.measured_lufs, result.clamped, result.limiter_reduction_db)
+
+    def add_segment(self, measured_lufs: float | None, clamped: bool, limiter_reduction_db: float) -> None:
         self.count += 1
-        if result.measured_lufs is None:
+        if measured_lufs is None:
             self.unmeasured += 1
-        if result.clamped:
+        if clamped:
             self.clamped += 1
-        if result.limiter_reduction_db > 0:
+        if limiter_reduction_db > 0:
             self.limited += 1
-            self.max_limiter_reduction_db = max(self.max_limiter_reduction_db, result.limiter_reduction_db)
+            self.max_limiter_reduction_db = max(self.max_limiter_reduction_db, limiter_reduction_db)
 
     def add_mix(self, reduction_db: float) -> None:
         if reduction_db > 0:

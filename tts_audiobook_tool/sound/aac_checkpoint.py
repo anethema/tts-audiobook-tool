@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +16,7 @@ from tts_audiobook_tool.sound.audio_writers import AacWriter, aac_bit_rate
 
 
 PROFILE_TAG = "tts_audiobook_take_v1"
+DEFAULT_LEVEL_TAG = "tts_audiobook_default_level_v1"
 FRAME_SAMPLES = 1024
 PSEUDO_SILENCE_MAX_SECONDS = 1.0
 PSEUDO_SILENCE_THRESHOLD_DB = -20.0
@@ -34,7 +35,7 @@ class AacTakeProfile:
     leading_silence: float
     trailing_silence: float
     # A constant gain is reversible under the same codec loss as a raw take.
-    # A clip requiring a limiter is stored at the original level.
+    # A clip requiring a limiter keeps the original level on its main track.
     gain_db: float | None
     measured_lufs: float | None
     gain_clamped: bool
@@ -67,12 +68,49 @@ class AacTakeProfile:
             return self.gain_db in (None, 0.0)
         return loudness == CHECKPOINT_NORMALIZATION and volume_db == 0 and self.gain_db is not None
 
+    def default_level_track(self, tags: dict[str, str]) -> tuple[AacTakeProfile, float] | None:
+        """Read the alternate track's edge timing and limiter reduction."""
+        if self.gain_db is not None or self.analysis_signature != ANALYSIS_SIGNATURE:
+            return None
+        try:
+            metadata = json.loads(tags[DEFAULT_LEVEL_TAG])
+            leading = metadata["leading_silence"]
+            trailing = metadata["trailing_silence"]
+            duration = self.samples / APP_SAMPLE_RATE
+            if (metadata["analysis_signature"] != ANALYSIS_SIGNATURE
+                    or not (0 <= leading <= duration and 0 <= trailing <= duration)):
+                return None
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        try:
+            reduction = float(metadata.get("limiter_reduction_db", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            reduction = 0.0
+        profile = replace(self, leading_silence=leading, trailing_silence=trailing)
+        return profile, reduction if math.isfinite(reduction) and reduction > 0 else 0.0
+
+
+def _edge_silence(sound: Sound) -> tuple[float, float]:
+    from tts_audiobook_tool.sound.silence_util import SilenceUtil
+
+    start = SilenceUtil.get_start_silence(
+        sound,
+        max_seconds=PSEUDO_SILENCE_MAX_SECONDS,
+        threshold_db_relative_to_peak=PSEUDO_SILENCE_THRESHOLD_DB,
+    )
+    end = SilenceUtil.get_end_silence(
+        sound,
+        max_seconds=PSEUDO_SILENCE_MAX_SECONDS,
+        threshold_db_relative_to_peak=PSEUDO_SILENCE_THRESHOLD_DB,
+    )
+    return start or 0.0, max(0.0, sound.duration - end) if end is not None else 0.0
+
 
 def save_take(sound: Sound, path: str, bitrate: str) -> None:
     # Local imports keep the ordinary FLAC and decoder paths independent
     # of resampling and loudness analysis.
     from tts_audiobook_tool.sound.loudness_leveling import LoudnessLeveling
-    from tts_audiobook_tool.sound.silence_util import SilenceUtil
     from tts_audiobook_tool.sound.sound_util import SoundUtil
 
     sound = SoundUtil.resample_if_necessary(sound, APP_SAMPLE_RATE)
@@ -80,34 +118,34 @@ def save_take(sound: Sound, path: str, bitrate: str) -> None:
         raise ValueError("Cannot encode an empty take")
     leveled = LoudnessLeveling.level(sound, CHECKPOINT_NORMALIZATION)
     gain_db = None
+    alternate = None
+    metadata = {}
     if leveled.limiter_reduction_db == 0 and np.max(np.abs(leveled.sound.data)) <= 1:
         data = leveled.sound.data
         gain_db = leveled.gain_db
     else:
         data = sound.data
-
-    start_silence = SilenceUtil.get_start_silence(
-        sound,
-        max_seconds=PSEUDO_SILENCE_MAX_SECONDS,
-        threshold_db_relative_to_peak=PSEUDO_SILENCE_THRESHOLD_DB,
-    )
-    end_silence = SilenceUtil.get_end_silence(
-        sound,
-        max_seconds=PSEUDO_SILENCE_MAX_SECONDS,
-        threshold_db_relative_to_peak=PSEUDO_SILENCE_THRESHOLD_DB,
-    )
+        alternate = leveled.sound.data
+        leading, trailing = _edge_silence(leveled.sound)
+        metadata[DEFAULT_LEVEL_TAG] = json.dumps({
+            "analysis_signature": ANALYSIS_SIGNATURE,
+            "leading_silence": leading,
+            "trailing_silence": trailing,
+            "limiter_reduction_db": leveled.limiter_reduction_db,
+        })
+    leading, trailing = _edge_silence(sound)
     profile = AacTakeProfile(
         samples=len(data),
         bitrate=aac_bit_rate(bitrate),
         analysis_signature=ANALYSIS_SIGNATURE,
-        leading_silence=start_silence or 0.0,
-        trailing_silence=max(0.0, sound.duration - end_silence) if end_silence is not None else 0.0,
+        leading_silence=leading,
+        trailing_silence=trailing,
         gain_db=gain_db,
         measured_lufs=leveled.measured_lufs,
         gain_clamped=leveled.clamped,
     )
-    with AacWriter(path, APP_SAMPLE_RATE, 1, bitrate, {PROFILE_TAG: json.dumps(asdict(profile))},
-                   checkpoint=True) as writer:
+    metadata[PROFILE_TAG] = json.dumps(asdict(profile))
+    with AacWriter(path, APP_SAMPLE_RATE, 1, bitrate, metadata, checkpoint=True, alternate_audio=alternate) as writer:
         writer.write(data)
 
 

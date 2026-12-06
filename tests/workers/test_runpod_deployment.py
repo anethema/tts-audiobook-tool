@@ -1,3 +1,4 @@
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
 import os
@@ -8,11 +9,36 @@ import subprocess
 import sys
 import tarfile
 from threading import Barrier
+import zlib
 
 import pytest
 
-from tts_audiobook_tool import runpod_bootstrap
+from tts_audiobook_tool import runpod_bootstrap, runpod_deployment
 from tts_audiobook_tool.runpod_deployment import worker_template
+
+
+def test_local_runtime_release_stays_upgradeable_after_source_pin_changes(monkeypatch):
+    monkeypatch.setattr(runpod_deployment, "_worker_command", runpod_deployment._worker_command.__wrapped__)
+    with monkeypatch.context() as deployed:
+        deployed.setattr(runpod_deployment, "_SOURCE_COMMIT", "11cf75e1f121f87f1b9a408c50fe92dda3913812")
+        deployed.setattr(
+            runpod_deployment, "_SOURCE_HASH", "fcf5a08ea3183418a84eb5a520b314dd32f222fce348758ecb6e871cbd823ad0",
+        )
+        endpoint = worker_template("Audiobook")
+        assert runpod_deployment.matches_worker_release(endpoint)
+        assert not runpod_deployment.matches_legacy_worker_release(endpoint)
+
+    assert endpoint["cmd"][-1] == "c890412a056374383523f39c31897080a2374d90ecadd2a4732268016c3dcfb6"
+    monkeypatch.setattr(runpod_deployment, "_SOURCE_COMMIT", "1" * 40)
+    monkeypatch.setattr(runpod_deployment, "_SOURCE_HASH", "2" * 64)
+    assert not runpod_deployment.matches_worker_release(endpoint)
+    assert runpod_deployment.matches_legacy_worker_release(endpoint)
+
+    command = endpoint["cmd"]
+    changed = base64.b64encode(zlib.compress(b"# Altered bootstrap")).decode()
+    for tampered in ([changed, *command[1:]], [command[0], "1" * 40, *command[2:]],
+                     [*command[:2], "2" * 64, command[-1]]):
+        assert not runpod_deployment.matches_legacy_worker_release({**endpoint, "cmd": tampered})
 
 
 def test_worker_source_checksum_covers_extracted_files(monkeypatch, tmp_path):

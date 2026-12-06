@@ -8,6 +8,7 @@ import pytest
 from tts_audiobook_tool.sound.audio_writers import (
     AacWriter, AudioWriteError, Chapter, ParallelAacWriter, open_writer, staging_path_for,
 )
+from tts_audiobook_tool.sound.parallel_aac import AacGroupProcesses
 
 
 pytestmark = pytest.mark.no_ffmpeg_exe
@@ -36,7 +37,8 @@ def _read(path):
     return duration, chapters, tags, pcm, packets
 
 
-def test_real_silent_joins_keep_the_original_sample_grid_and_chapters(tmp_path, monkeypatch):
+@pytest.mark.parametrize("workers", [4, 6])
+def test_real_silent_joins_keep_the_original_sample_grid_and_chapters(tmp_path, monkeypatch, workers):
     pause = np.zeros(14533, dtype="float32")
     piece = np.concatenate([_tone(54063), pause])
     pcm = np.concatenate([piece, piece, _tone(191101), pause, piece, _tone(1777)])
@@ -56,8 +58,8 @@ def test_real_silent_joins_keep_the_original_sample_grid_and_chapters(tmp_path, 
         Chapter(len(piece) / RATE, len(pcm) / RATE, "Two"),
     ]
     files = [tmp_path / "reference.m4b", tmp_path / "parallel.m4b"]
-    for workers, path in zip([1, 4], files):
-        with open_writer(str(path), RATE, 1, metadata={"title": "Example"}, aac_workers=workers) as writer:
+    for count, path in zip([1, workers], files):
+        with open_writer(str(path), RATE, 1, metadata={"title": "Example"}, aac_workers=count) as writer:
             for offset in range(0, len(pcm), 797):
                 writer.write(pcm[offset:offset + 797])
             writer.set_chapters(chapters)
@@ -81,11 +83,21 @@ def test_unsplittable_stereo_stream_is_bounded_and_matches_continuous_encoder(tm
     reference, parallel = tmp_path / "baseline.m4b", tmp_path / "parallel.m4b"
     with AacWriter(str(reference), RATE, 2) as serial:
         serial.write(data)
-    with open_writer(str(parallel), RATE, 2, aac_workers=2) as writer:
+    with open_writer(str(parallel), RATE, 2, aac_workers=6) as writer:
         writer.write(data)
         assert writer._serial is not None and not writer._pending
+        assert not writer._processes._children
         assert writer._size <= 2 * RATE
     assert _read(parallel)[4] == _read(reference)[4]
+
+
+def test_missing_pyav_packet_data_api_keeps_threaded_encoding(tmp_path, monkeypatch):
+    monkeypatch.delattr(av.packet, "packet_sidedata_type_from_literal")
+    path = tmp_path / "book.m4b"
+    with open_writer(str(path), RATE, 1, aac_workers=6) as writer:
+        assert writer._processes is None
+        writer.write(np.zeros(RATE // 2, dtype="float32"))
+    assert _read(path)[0] == RATE // 2
 
 
 @pytest.mark.parametrize("stop", ["cancel", "failure", "empty"])
@@ -110,5 +122,34 @@ def test_abort_releases_workers_and_preserves_previous_output(tmp_path, monkeypa
                 writer.write(np.zeros(RATE // 2, dtype="float32"))
     assert not writer.is_open
     assert not any(t.is_alive() for t in writer._pool._threads)
+    assert path.read_bytes() == b"existing"
+    assert not Path(staging_path_for(str(path))).exists()
+
+
+@pytest.mark.parametrize("stop", ["cancel", "exit"])
+def test_failed_process_export_reaps_child_and_preserves_previous_output(tmp_path, monkeypatch, stop):
+    path = tmp_path / "book.m4b"
+    path.write_bytes(b"existing")
+    launched = Event()
+    children = []
+    original = AacGroupProcesses._child
+
+    def capture_child(self):
+        child = original(self)
+        children.append(child)
+        if stop == "exit":
+            child.kill()
+        launched.set()
+        return child
+
+    monkeypatch.setattr(AacGroupProcesses, "_child", capture_child)
+    writer = open_writer(str(path), RATE, 1, aac_workers=6,
+                         cancel_check=lambda: stop == "cancel" and launched.is_set())
+    expected = "Interrupted" if stop == "cancel" else "worker exited"
+    with pytest.raises(AudioWriteError, match=expected), writer:
+        writer.write(np.zeros(RATE // 2, dtype="float32"))
+    assert len(children) == 1
+    child, = children
+    assert child.returncode is not None and child.stdin.closed and child.stdout.closed
     assert path.read_bytes() == b"existing"
     assert not Path(staging_path_for(str(path))).exists()

@@ -8,6 +8,7 @@ gr = pytest.importorskip("gradio", minversion="6.17.3")
 
 from test_gradio_voice_workflow import VoiceApp
 from tts_audiobook_tool import gradio_app, web_api_keys, web_runpod_panel, web_runpod_s3_settings
+from tts_audiobook_tool.constants import AAC_BITRATE_DEFAULT, AAC_BITRATES
 from tts_audiobook_tool.generation_events import BookRenderTelemetry
 from tts_audiobook_tool.web_runpod_client import RunpodError
 
@@ -203,6 +204,7 @@ def test_runpod_render_and_resume_follow_shared_progress_and_download(runpod_ui,
     output = tmp_path / "audiobook.abr.m4b"
     output.write_bytes(b"audiobook fixture")
     events = []
+    bitrate = next(value for value in AAC_BITRATES if value != AAC_BITRATE_DEFAULT)
 
     def start(session, voices, **options):
         events.append("start")
@@ -210,6 +212,7 @@ def test_runpod_render_and_resume_follow_shared_progress_and_download(runpod_ui,
         assert "NARRATOR" in voices
         assert options["api_key"] == key and options["endpoint_id"] == endpoint
         assert options["max_in_flight"] == 3
+        assert options["runtime_settings"].aac_bitrate == bitrate
         assert options["validate_audio"] and options["performance_cues"] and options["auto_concat"]
         assert options["first_line"] == 1 and options["last_line"] is None
         options["on_status"]("Waiting for a Runpod worker to prepare the book.")
@@ -250,7 +253,10 @@ def test_runpod_render_and_resume_follow_shared_progress_and_download(runpod_ui,
         for component, value in zip(resume_event.inputs[1:], ("runpod", endpoint, key), strict=True):
             ui.values[component._id] = value
         parallel = next(component for component in generate.inputs if getattr(component, "label", "") == "Parallel submissions")
+        bitrate_input = next(component for component in generate.inputs
+                             if getattr(component, "label", "") == "Automatic M4B bitrate")
         ui.values[parallel._id] = 3
+        ui.values[bitrate_input._id] = bitrate
 
         for event in (generate, resume_event):
             started, completed = await ui.run(event)

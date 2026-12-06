@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from itertools import islice
+import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -202,6 +205,36 @@ def get_book_take_path(session: BookSession, run_id: str, line: int, filename: s
         except (OSError, ValueError) as error:
             raise WebBookOutputError("The selected take could not be read.") from error
         return str(path)
+
+
+def get_book_render_bitrate(session: BookSession, run_id: str) -> str | None:
+    """Recover the bitrate selected for an assembled or partial rendering."""
+    directory = _run_directory(session, run_id)
+    marker = directory / "audiobook.abr.bitrate.json"
+    if not marker.is_symlink():
+        with suppress(OSError, ValueError):
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("bitrate") in AAC_BITRATES:
+                return payload["bitrate"]
+
+    from tts_audiobook_tool.sound.aac_checkpoint import AacTakeProfile
+    from tts_audiobook_tool.sound.audio_decoder import AudioDecodeError, AudioDecoder
+    from tts_audiobook_tool.sound.audio_writers import aac_bit_rate
+
+    segments = directory / PROJECT_SOUND_SEGMENTS_SUBDIR
+    if segments.is_symlink():
+        return None
+    supported = {aac_bit_rate(value): value for value in AAC_BITRATES}
+    with suppress(OSError), os.scandir(segments) as entries:
+        # Keep this lookup bounded even when the rendering has thousands of takes.
+        for entry in islice(entries, 64):
+            if not entry.name.lower().endswith(".m4a") or not entry.is_file(follow_symlinks=False):
+                continue
+            with suppress(AudioDecodeError), AudioDecoder(entry.path) as audio:
+                profile = AacTakeProfile.from_tags(audio.metadata)
+                if profile is not None and profile.bitrate in supported:
+                    return supported[profile.bitrate]
+    return None
 
 
 def _resolved_export(directory: Path, path: Path) -> Path | None:

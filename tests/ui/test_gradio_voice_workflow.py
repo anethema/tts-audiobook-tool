@@ -19,7 +19,7 @@ from tts_audiobook_tool.app_types import Book, BookSection, RoomReverb
 from tts_audiobook_tool.app_types.book_serialization import save_book_to_project_text_file
 from tts_audiobook_tool.app_types.delivery_cue import DeliveryCue
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
-from tts_audiobook_tool.constants import PROJECT_TEXT_FILE_NAME
+from tts_audiobook_tool.constants import AAC_BITRATE_DEFAULT, AAC_BITRATES, PROJECT_TEXT_FILE_NAME
 from tts_audiobook_tool.generation_events import BookRenderTelemetry
 from tts_audiobook_tool.speaker_assign.attribution import AttributionsFile, RangeAttribution, UtteranceAttribution
 from tts_audiobook_tool.speaker_assign.roster import NEUTRAL_CHARACTER_VOICE_DIRECTION, Roster, RosterCharacter
@@ -1050,6 +1050,7 @@ def test_model_install_settings_and_batch_reach_render_callbacks(tmp_path, monke
     setup = []
     setup_progress = []
     rendered = []
+    bitrate = next(value for value in AAC_BITRATES if value != AAC_BITRATE_DEFAULT)
 
     def install(model, *, on_progress, cancel_event):
         assert not cancel_event.is_set()
@@ -1059,6 +1060,7 @@ def test_model_install_settings_and_batch_reach_render_callbacks(tmp_path, monke
         on_progress(gradio_app.ModelSetupProgress(5, 5, "Setup complete"))
 
     def render_book(model, session, voices, **kwargs):
+        assert kwargs["runtime_settings"].aac_bitrate == bitrate
         rendered.append((model, kwargs["model_options"], kwargs["batch_size"]))
         return reference["path"]
 
@@ -1095,7 +1097,11 @@ def test_model_install_settings_and_batch_reach_render_callbacks(tmp_path, monke
         settings[labels.index("Temperature")] = 0.7
         await ui.run(apply, None, *settings)
         assert ui.state[apply.inputs[0]._id] == {"venv-qwen3tts": {"temperature": 0.7}}
-        await ui.run(ui.event("generate_audiobook"))
+        generate = ui.event("generate_audiobook")
+        generate_inputs = {getattr(component, "label", None): component for component in generate.inputs}
+        ui.values[generate_inputs["Render on"]._id] = "local"
+        ui.values[generate_inputs["Automatic M4B bitrate"]._id] = bitrate
+        await ui.run(generate)
         compare = ui.event("compare_samples")
         await ui.run(compare, ["venv-breeze", "venv-qwen3tts"], "A preview.", "en",
                      *[ui.values[c._id] for c in compare.inputs[3:]])

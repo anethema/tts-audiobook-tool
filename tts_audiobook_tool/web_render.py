@@ -323,7 +323,6 @@ def _project_state(
                 language_code=language_code,
                 tts_model_type=model.id,
                 export_type=ExportType.AAC,
-                checkpoint_format=runtime_settings.checkpoint_format,
                 gen_auto_concat=False,
                 word_substitutions=word_substitutions or {},
                 strictness=strictness.id if strictness is not None else "",
@@ -1286,6 +1285,7 @@ def _export_checkpoint(state: State, output: Path, total: int, cancel_event: thr
             bookmark_indices=[],
             stem_path=str(staging_dir / "audiobook"),
             use_upsampler=False,
+            export_type=ExportType.AAC,
         )
     finally:
         interrupts.set_external_event(None)

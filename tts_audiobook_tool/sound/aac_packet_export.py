@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections import deque
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
+from threading import Event
 from typing import Sequence, TYPE_CHECKING
 
 import numpy as np
@@ -13,7 +17,7 @@ if TYPE_CHECKING:
     from tts_audiobook_tool.app_types import NormalizationSpecs
 
 from tts_audiobook_tool.constants import APP_SAMPLE_RATE
-from tts_audiobook_tool.sound.aac_checkpoint import AacTakeProfile, FRAME_SAMPLES
+from tts_audiobook_tool.sound.aac_checkpoint import AacTakeProfile, CHECKPOINT_NORMALIZATION, FRAME_SAMPLES
 from tts_audiobook_tool.sound.audio_writers import (
     AacWriter, AudioWriteError, Chapter, _DiscardableFile, _delete_silently,
     aac_bit_rate, set_mp4_chapters, staging_path_for,
@@ -23,14 +27,15 @@ from tts_audiobook_tool.sound.audio_writers import (
 TIME_BASE = Fraction(1, APP_SAMPLE_RATE)
 # Limit the lookahead when no pause can host an independent AAC join.
 MAX_PENDING_SAMPLES = 30 * APP_SAMPLE_RATE
+MAX_QUEUED_SAMPLES = 4 * MAX_PENDING_SAMPLES
+MAX_PACKET_REBUILD_WORKERS = 4
 
 
 class PacketExportUnavailable(Exception):
     """This export requires one continuous waveform encode."""
 
 
-def _audio_stream(container):
-    stream = container.streams.best("audio")
+def _audio_stream(stream):
     if (stream is not None and stream.time_base == TIME_BASE
             and stream.codec_context.name == "aac" and stream.codec_context.profile == "LC"
             and stream.codec_context.sample_rate == APP_SAMPLE_RATE
@@ -39,15 +44,26 @@ def _audio_stream(container):
     return None
 
 
-def _take_profile(
-        container, stream, bitrate: int, loudness: NormalizationSpecs | None, volume_db: float,
-) -> AacTakeProfile | None:
+def _copy_source(container, bitrate: int, loudness: NormalizationSpecs | None, volume_db: float):
+    stream = _audio_stream(container.streams.best("audio"))
     profile = AacTakeProfile.from_tags(container.metadata)
-    if (stream is not None and profile is not None and stream.start_time == 0
-            and stream.duration == profile.samples and profile.bitrate == bitrate
-            and profile.matches_normalization(loudness, volume_db)):
-        return profile
-    return None
+    if (stream is None or profile is None or stream.start_time != 0
+            or stream.duration != profile.samples or profile.bitrate != bitrate):
+        return None
+    if profile.matches_normalization(loudness, volume_db):
+        return stream, profile, 0.0
+    if loudness != CHECKPOINT_NORMALIZATION or volume_db != 0:
+        return None
+    alternate_info = profile.default_level_track(container.metadata)
+    audio = container.streams.audio
+    if alternate_info is None or len(audio) != 2 or audio[0].index != stream.index:
+        return None
+    alternate = _audio_stream(audio[1])
+    if (alternate is None or alternate.start_time != 0 or alternate.duration != profile.samples
+            or alternate.codec_context.extradata != stream.codec_context.extradata):
+        return None
+    alternate_profile, limiter_reduction_db = alternate_info
+    return alternate, alternate_profile, limiter_reduction_db
 
 
 def is_packet_copy_candidate(
@@ -57,8 +73,7 @@ def is_packet_copy_candidate(
 
     try:
         with av.open(path) as container:
-            return _take_profile(container, _audio_stream(container), aac_bit_rate(bitrate),
-                                 loudness, volume_db) is not None
+            return _copy_source(container, aac_bit_rate(bitrate), loudness, volume_db) is not None
     except (OSError, av.error.FFmpegError):
         return False
 
@@ -68,6 +83,7 @@ class PacketTake:
     profile: AacTakeProfile
     config: bytes
     packets: tuple[bytes, ...]
+    limiter_reduction_db: float = 0.0
 
     def audio(self) -> np.ndarray:
         """Decode the leveled waveform if this take needs a local rebuild."""
@@ -96,9 +112,11 @@ def _read_take(
 
     try:
         with av.open(path) as container:
-            stream = _audio_stream(container)
-            profile = _take_profile(container, stream, bitrate, loudness, volume_db)
-            if profile is None or stream.codec_context.extradata != config:
+            source = _copy_source(container, bitrate, loudness, volume_db)
+            if source is None:
+                return None
+            stream, profile, limiter_reduction_db = source
+            if stream.codec_context.extradata != config:
                 return None
             packets = []
             pts = -FRAME_SAMPLES
@@ -113,7 +131,7 @@ def _read_take(
                 pts += FRAME_SAMPLES
             if pts < profile.samples:
                 return None
-            return PacketTake(profile, config, tuple(packets))
+            return PacketTake(profile, config, tuple(packets), limiter_reduction_db)
     except (OSError, av.error.FFmpegError):
         return None
 
@@ -132,11 +150,13 @@ def _encoder(bitrate: int):
     return encoder
 
 
-def _encode(encoder, audio: np.ndarray):
+def _encode(encoder, audio: np.ndarray, stopping: Event | None = None):
     import av
 
     planar = AacWriter.to_planar(audio.reshape(-1, 1))
     for offset in range(0, planar.shape[1], AacWriter.MAX_FRAME_SAMPLES):
+        if stopping is not None and stopping.is_set():
+            raise AudioWriteError("Interrupted by user")
         frame = av.AudioFrame.from_ndarray(
             planar[:, offset:offset + AacWriter.MAX_FRAME_SAMPLES], format="fltp", layout="mono",
         )
@@ -157,6 +177,14 @@ class _Part:
         return self.audio.profile.samples if isinstance(self.audio, PacketTake) else len(self.audio)
 
 
+@dataclass
+class _QueuedGroup:
+    start: int
+    stop: int
+    samples: int
+    packets: tuple[bytes, ...] | Future[tuple[bytes, ...]]
+
+
 class AacPacketExport:
     """Copy compatible packets and encode only the parts requiring waveform work.
 
@@ -170,6 +198,7 @@ class AacPacketExport:
 
     def __init__(
             self, dest_path: str, template_path: str, bitrate: str, metadata: dict[str, str] | None,
+            *, workers: int = 1, cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         import av
 
@@ -183,6 +212,12 @@ class AacPacketExport:
         self._content_end = 0
         self._adjustments: dict[int, int] = {}
         self._open = False
+        self._workers = min(workers, MAX_PACKET_REBUILD_WORKERS)
+        self._cancel_check = cancel_check
+        self._stopping = Event()
+        self._pool: ThreadPoolExecutor | None = None
+        self._queued: deque[_QueuedGroup] = deque()
+        self._queued_samples = 0
 
         encoder = _encoder(self._bitrate)
         self._config = encoder.extradata
@@ -195,7 +230,7 @@ class AacPacketExport:
 
         try:
             with av.open(template_path) as source:
-                stream = _audio_stream(source)
+                stream = _audio_stream(source.streams.best("audio"))
                 if stream is None or stream.codec_context.extradata != self._config:
                     raise PacketExportUnavailable("AAC take configuration is incompatible")
                 self._file = _DiscardableFile(self._staging_path)
@@ -203,7 +238,9 @@ class AacPacketExport:
                 try:
                     self._container = av.open(
                         self._file, mode="w", format="ipod",
-                        options={"movflags": "+faststart", "movie_timescale": str(APP_SAMPLE_RATE)},
+                        options={
+                            "movflags": "+faststart", "movie_timescale": str(APP_SAMPLE_RATE), "flush_packets": "0",
+                        },
                     )
                     self._stream = self._container.add_stream_from_template(stream)
                     self._stream.time_base = TIME_BASE
@@ -219,6 +256,7 @@ class AacPacketExport:
 
     def append(self, index: int, audio: PacketTake | np.ndarray, samples: int, *, final: bool) -> None:
         """Append a rendered part and commit at a safe silence boundary."""
+        self._check_cancel()
         part = _Part(audio, samples)
         if part.content_samples > samples:
             raise ValueError("Rendered audio exceeds its duration")
@@ -242,34 +280,87 @@ class AacPacketExport:
         pause_adjustment = adjustment - (self._group_start - self._planned_group_start)
         if part.samples + pause_adjustment < part.content_samples:
             raise PacketExportUnavailable("An AAC join would exceed the available trailing silence")
-        self._write_group(boundary, final=final)
+        self._commit_group(boundary, final=final)
         self._adjustments[index] = pause_adjustment
         self._group_start = self._samples + adjustment
         self._planned_group_start = self._samples
         self._parts.clear()
         self._content_end = 0
 
-    def _group_packets(self):
-        if len(self._parts) == 1 and isinstance(self._parts[0].audio, PacketTake):
-            yield from self._parts[0].audio.packets
-            return
+    def _group_packets(self, parts: list[_Part], content_end: int) -> tuple[bytes, ...]:
+        import av
 
-        data = np.zeros(max(self._content_end, 1), dtype=np.float32)
+        data = np.zeros(max(content_end, 1), dtype=np.float32)
         offset = 0
-        for part in self._parts:
+        for part in parts:
+            if self._stopping.is_set():
+                raise AudioWriteError("Interrupted by user")
             audio = part.audio.audio() if isinstance(part.audio, PacketTake) else part.audio
             data[offset:offset + len(audio)] = audio
             offset += part.samples
-        encoder = _encoder(self._bitrate)
-        yield from (bytes(packet) for packet in _encode(encoder, data))
+        try:
+            encoder = _encoder(self._bitrate)
+            return tuple(bytes(packet) for packet in _encode(encoder, data, self._stopping))
+        except av.error.FFmpegError as error:
+            raise AudioWriteError(f"Couldn't assemble audiobook: {error}") from error
 
-    def _write_group(self, boundary: int, *, final: bool) -> None:
+    def _check_cancel(self) -> None:
+        if self._cancel_check is not None and self._cancel_check():
+            self._stopping.set()
+            raise AudioWriteError("Interrupted by user")
+
+    def _commit_group(self, boundary: int, *, final: bool) -> None:
+        start = self._group_start - FRAME_SAMPLES
+        stop = boundary if final else boundary - FRAME_SAMPLES
+        samples = self._samples - self._planned_group_start
+        while self._queued:
+            first = self._queued[0].packets
+            full = len(self._queued) >= 8 * self._workers or self._queued_samples + samples > MAX_QUEUED_SAMPLES
+            if isinstance(first, Future) and not first.done() and not full:
+                break
+            self._drain_one()
+
+        packets: tuple[bytes, ...] | Future[tuple[bytes, ...]]
+        if len(self._parts) == 1 and isinstance(self._parts[0].audio, PacketTake):
+            packets = self._parts[0].audio.packets
+        elif self._workers <= 1:
+            packets = self._group_packets(self._parts, self._content_end)
+        else:
+            if self._pool is None:
+                from tts_audiobook_tool.assembly_resources import initialize_assembly_worker
+
+                self._pool = ThreadPoolExecutor(
+                    self._workers, thread_name_prefix="audiobook-aac-rebuild", initializer=initialize_assembly_worker,
+                )
+            packets = self._pool.submit(self._group_packets, self._parts.copy(), self._content_end)
+
+        if isinstance(packets, Future) or self._queued:
+            self._queued.append(_QueuedGroup(start, stop, samples, packets))
+            self._queued_samples += samples
+        else:
+            self._write_group(start, stop, packets)
+
+    def _drain_one(self) -> None:
+        group = self._queued[0]
+        packets = group.packets
+        if isinstance(packets, Future):
+            while not packets.done():
+                self._check_cancel()
+                try:
+                    packets.result(timeout=0.1)
+                except TimeoutError:
+                    pass
+            self._check_cancel()
+            packets = packets.result()
+        self._write_group(group.start, group.stop, packets)
+        self._queued.popleft()
+        self._queued_samples -= group.samples
+
+    def _write_group(self, pts: int, stop: int, packets: Iterable[bytes]) -> None:
         import av
 
-        stop = boundary if final else boundary - FRAME_SAMPLES
-        pts = self._group_start - FRAME_SAMPLES
         try:
-            for payload in self._group_packets():
+            for payload in packets:
                 if pts >= stop:
                     raise PacketExportUnavailable("An AAC packet would extend past the join")
                 self._mux(payload, pts, min(FRAME_SAMPLES, stop - pts))
@@ -295,11 +386,20 @@ class AacPacketExport:
 
     def close(self, chapters: Sequence[Chapter]) -> None:
         try:
+            self._check_cancel()
+            while self._queued:
+                self._drain_one()
+            if self._pool is not None:
+                self._pool.shutdown()
             if chapters:
                 set_mp4_chapters(self._container, chapters, APP_SAMPLE_RATE)
             self._container.close()
             self._file.close()
+            self._check_cancel()
             os.replace(self._staging_path, self._dest_path)
+        except PacketExportUnavailable:
+            self.abort()
+            raise
         except Exception as error:
             self.abort()
             raise AudioWriteError(f"Couldn't finalize audiobook: {error}") from error
@@ -309,6 +409,11 @@ class AacPacketExport:
         if self._open:
             self._open = False
             try:
+                self._stopping.set()
+                if self._pool is not None:
+                    self._pool.shutdown(cancel_futures=True)
+                self._queued.clear()
+                self._parts.clear()
                 self._file.discard()
                 container = getattr(self, "_container", None)
                 if container is not None:

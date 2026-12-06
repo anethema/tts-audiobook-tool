@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 import os
@@ -133,12 +132,7 @@ class GenerateUtil:
             hard-resets the model worker)
         Raises CheckpointWriteError if accepted audio cannot be saved.
         """
-        writer = (
-            CheckpointWriteQueue(batch_size)
-            if getattr(state.project, "checkpoint_format", "flac") == "aac"
-            else None
-        )
-        with writer or nullcontext():
+        with CheckpointWriteQueue(batch_size) as writer:
             try:
                 return GenerateUtil._generate_files(
                     state, indices_set, batch_size, is_regen, staging_dir, suppress_validation_passes, writer,
@@ -155,7 +149,7 @@ class GenerateUtil:
         is_regen: bool,
         staging_dir: str,
         suppress_validation_passes: bool,
-        writer: CheckpointWriteQueue | None,
+        writer: CheckpointWriteQueue,
         *,
         guard_first_batch: bool,
     ) -> bool:
@@ -312,10 +306,9 @@ class GenerateUtil:
             return f"Saved: {COL_DIM}{link}{Ansi.RESET}"
 
         def receive_queued_saves(*, drain: bool = False, make_space: bool = False) -> None:
-            if writer is not None:
-                for saved in writer.collect(drain=drain, make_space=make_space):
-                    if message := receive_save(saved):
-                        printt(message)
+            for saved in writer.collect(drain=drain, make_space=make_space):
+                if message := receive_save(saved):
+                    printt(message)
 
         def emit_progress(current_indices: tuple[int, ...] = ()) -> None:
             num_errored = len(errored_indices)
@@ -589,13 +582,9 @@ class GenerateUtil:
                         save_take, index, phrase_group, validation_result, stt_info,
                         new_retry_count > max_retries, did_improve, quiet_pass,
                     )
-                    if writer is None:
-                        if message := receive_save(save()):
-                            message_lines.append(message)
-                    else:
-                        receive_queued_saves(make_space=True)
-                        if not write_error:
-                            writer.submit(save)
+                    receive_queued_saves(make_space=True)
+                    if not write_error:
+                        writer.submit(save)
 
                 if quiet_pass and len(message_lines) == 1:
                     if write_error:
@@ -626,8 +615,8 @@ class GenerateUtil:
 
             receive_queued_saves()
 
-            # Include synchronous saves, pruning and any time waiting for
-            # room in the writer queue. Error batches may exit early.
+            # Include any time waiting for room in the writer queue.
+            # Error batches may exit early.
             if (
                 not write_error
                 and len(results) == len(indices)
@@ -645,25 +634,26 @@ class GenerateUtil:
                     generation_eta.add_retry(index, voice)
 
             eta_seconds = generation_eta.seconds_remaining()
-            if writer is not None:
-                if write_durations:
-                    seconds_per_write = sum(write_durations) / len(write_durations)
-                    drain_eta = writer.pending * seconds_per_write
-                    if not generation_eta.remaining_items:
-                        eta_seconds = drain_eta
-                    elif eta_seconds is not None:
-                        # The writer can overlap synthesis, except for the
-                        # writes submitted by the final sub-batch.
-                        if queue:
-                            last_batch_size = len(queue[-1][-1].items)
-                        elif pending_retries:
-                            last_batch_size = generation_eta.last_pending_retry_batch_size
-                        else:
-                            last_batch_size = len(current_round[-1].items)
-                        all_writes_eta = drain_eta + generation_eta.remaining_items * seconds_per_write
-                        eta_seconds = max(eta_seconds + last_batch_size * seconds_per_write, all_writes_eta)
-                elif not generation_eta.remaining_items and writer.pending:
-                    eta_seconds = None
+            if write_durations:
+                seconds_per_write = sum(write_durations) / len(write_durations)
+                drain_eta = writer.pending * seconds_per_write
+                if not generation_eta.remaining_items:
+                    eta_seconds = drain_eta
+                elif eta_seconds is not None:
+                    # The writer can overlap synthesis, except for the
+                    # writes submitted by the final sub-batch.
+                    if queue:
+                        last_batch_size = len(queue[-1][-1].items)
+                    elif pending_retries:
+                        last_batch_size = generation_eta.last_pending_retry_batch_size
+                    else:
+                        last_batch_size = len(current_round[-1].items)
+                    all_writes_eta = drain_eta + generation_eta.remaining_items * seconds_per_write
+                    eta_seconds = max(eta_seconds + last_batch_size * seconds_per_write, all_writes_eta)
+            elif not generation_eta.remaining_items and writer.pending:
+                eta_seconds = None
+            if write_error:
+                eta_seconds = None
             elapsed = monotonic() - generation_started
             speed_multiplier = saved_audio_seconds / elapsed if saved_audio_seconds > 0 and elapsed > 0 else None
             emit_progress()
@@ -680,13 +670,14 @@ class GenerateUtil:
             # console; keep only the blank-line separator between batches.
             printt()
 
-        if writer is not None:
-            if writer.pending:
-                GenerationEvents.emit(GenerationPhase("Saving audio"))
-                eta_seconds = writer.pending * sum(write_durations) / len(write_durations) if write_durations else None
-                emit_progress()
-                receive_queued_saves(drain=True)
-            did_interrupt = did_interrupt or Interrupts().did_interrupt
+        had_pending_writes = bool(writer.pending)
+        if had_pending_writes:
+            GenerationEvents.emit(GenerationPhase("Saving audio"))
+            eta_seconds = writer.pending * sum(write_durations) / len(write_durations) if write_durations else None
+            emit_progress()
+            receive_queued_saves(drain=True)
+        did_interrupt = did_interrupt or Interrupts().did_interrupt
+        if had_pending_writes or did_interrupt:
             eta_seconds = None if did_interrupt or write_error else 0.0
             elapsed = monotonic() - generation_started
             speed_multiplier = saved_audio_seconds / elapsed if saved_audio_seconds > 0 and elapsed > 0 else None
@@ -1078,7 +1069,6 @@ class GenerateUtil:
         project = state.project
         in_project = not is_real_time and not dir_path
         directory = Path(dir_path or (project.realtime_path if is_real_time else project.sound_segments_path))
-        use_aac = not is_real_time and getattr(project, "checkpoint_format", "flac") == "aac"
 
         file_name = SoundSegmentUtil.make_file_name(
             index=index,
@@ -1088,7 +1078,7 @@ class GenerateUtil:
             tts_model_type=project.get_tts_model_type().value,
             is_real_time=is_real_time,
             voice_tag=voice_tag,
-            suffix=".m4a" if use_aac else ".flac",
+            suffix=".flac" if is_real_time else ".m4a",
         )
         path = directory / file_name
         audio = validation_result.sound if sound is None else sound
@@ -1103,8 +1093,7 @@ class GenerateUtil:
                 )
 
             path, replaced = choose_checkpoint_path(path)
-            bitrate = state.prefs.aac_bitrate if use_aac else AAC_BITRATE_DEFAULT
-            error = write_checkpoint(path, audio, stt_info, bitrate)
+            error = write_checkpoint(path, audio, stt_info, state.prefs.aac_bitrate)
             if error:
                 return error, str(path)
 

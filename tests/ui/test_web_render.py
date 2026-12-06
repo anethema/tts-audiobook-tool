@@ -698,10 +698,7 @@ def test_book_retries_only_missing_audio_and_keeps_completed_export(monkeypatch,
     assert pronunciations == [{}, {}, {}, {"fox": "focks"}]
 
 
-@pytest.mark.parametrize(("checkpoint_format", "suffix"), [("flac", ".flac"), ("aac", ".m4a")])
-def test_selective_generation_shares_checkpoint_and_regeneration_retains_existing_takes(
-    monkeypatch, tmp_path, checkpoint_format, suffix,
-):
+def test_selective_generation_reuses_legacy_flac_and_regeneration_adds_aac(monkeypatch, tmp_path):
     from tts_audiobook_tool.app_types.validation_result import SkippedResult
     from tts_audiobook_tool.generate_util import GenerateUtil
     from tts_audiobook_tool.project_support.sound_segment_util import get_segment_stt_info_path
@@ -725,12 +722,14 @@ def test_selective_generation_shares_checkpoint_and_regeneration_retains_existin
     ])
     time = np.arange(24000, dtype=np.float32) / 24000
     sample = Sound(0.12 * np.sin(2 * np.pi * time * 400), 24000)
+    bitrate = next(value for value in AAC_BITRATES if value != AAC_BITRATE_DEFAULT)
     export_path = None
 
     def submit(*, state, indices, batch_size, is_regen, staging_dir, **_):
         requests.append((indices, is_regen))
         assert state.project.strictness is Strictness.HIGH
         assert state.project.max_retries == 0
+        assert state.prefs.aac_bitrate == bitrate
         assert bool(staging_dir) is is_regen
         if is_regen and export_path is not None:
             assert export_path.is_file()
@@ -740,6 +739,7 @@ def test_selective_generation_shares_checkpoint_and_regeneration_retains_existin
                 is_real_time=False, dir_path=staging_dir or None,
             )
             assert not error
+            assert Path(path).suffix == ".m4a"
             if staging_dir:
                 get_segment_stt_info_path(path).write_text("{}", encoding="utf-8")
         return "job"
@@ -748,31 +748,37 @@ def test_selective_generation_shares_checkpoint_and_regeneration_retains_existin
     monkeypatch.setattr(
         web_render.ModelWorker, "get_event", lambda **_: GenerationFinished("job", next(statuses), ""),
     )
-    options = dict(validate_audio=False, strictness="high", max_retries=0, on_progress=lambda *args: events.append(args))
-    assert web_render.render_book(
-        session, {}, first_line=2, last_line=2,
-        runtime_settings=WebRuntimeSettings(checkpoint_format=checkpoint_format), **options,
-    ) is None
+    options = dict(validate_audio=False, strictness="high", max_retries=0, on_progress=lambda *args: events.append(args),
+                   runtime_settings=WebRuntimeSettings(aac_bitrate=bitrate))
+    assert web_render.render_book(session, {}, first_line=2, last_line=2, **options) is None
     assert events == [(0, 1), (1, 1)]
+    checkpoint, = (tmp_path / "renders").iterdir()
+    first, = (checkpoint / "segments").glob("*.m4a")
+    legacy_take = first.with_suffix(".flac")
+    soundfile.write(legacy_take, sample.data, sample.sr)
+    first.unlink()
+    legacy_contents = legacy_take.read_bytes()
     assert web_render.render_book(session, {}, first_line=2, last_line=2, auto_concat=False, **options) is None
     assert requests == [({1}, False)]
 
     export_path = Path(web_render.render_book(session, {}, **options))
     before = export_path.read_bytes()
     directory = export_path.parent
-    originals = sorted((directory / "segments").glob(f"*{suffix}"))
-    assert len(originals) == 3
+    originals = sorted((directory / "segments").glob("*.m4a"))
+    assert len(originals) == 2
+    assert legacy_take.is_file()
+    assert json.loads(export_path.with_suffix(".bitrate.json").read_text(encoding="utf-8"))["bitrate"] == bitrate
     assert len(list((tmp_path / "renders").iterdir())) == 1
 
     with pytest.raises(web_render.WebRenderError, match="stopped"):
         web_render.render_book(session, {}, first_line=2, last_line=2, regenerate=True, **options)
     assert export_path.read_bytes() == before
-    assert sorted((directory / "segments").glob(f"*{suffix}")) == originals
+    assert sorted((directory / "segments").glob("*.m4a")) == originals
 
     replace_path = Path.replace
 
     def fail_audio_move(source, target):
-        if source.suffix == suffix and "[take " in Path(target).name:
+        if source.suffix == ".m4a" and "[take " in Path(target).name:
             raise OSError("test failed audio move")
         return replace_path(source, target)
 
@@ -787,7 +793,7 @@ def test_selective_generation_shares_checkpoint_and_regeneration_retains_existin
         session, {}, first_line=2, last_line=2, regenerate=True, auto_concat=False, **options,
     ) is None
     assert not export_path.exists()
-    takes = set((directory / "segments").glob(f"*{suffix}"))
+    takes = set((directory / "segments").glob("*.m4a"))
     assert set(originals) < takes
     new, = takes - set(originals)
     assert new.name.startswith("[00002]")
@@ -796,6 +802,7 @@ def test_selective_generation_shares_checkpoint_and_regeneration_retains_existin
     assert get_segment_stt_info_path(new).is_file()
     assert web_render.render_book(session, {}, **options) == str(export_path)
     assert export_path.is_file()
+    assert legacy_take.read_bytes() == legacy_contents
     assert requests == [({1}, False), ({0, 2}, False), ({1}, True), ({1}, True), ({1}, True)]
 
 
@@ -906,7 +913,7 @@ def test_automatic_export_rebuilds_for_pacing_and_bitrate_without_regenerating_t
     ))
     monkeypatch.setattr(ConcatUtil, "make_file", make_file)
     output = Path(web_render.render_book(session, {}, validate_audio=False))
-    files = sorted((output.parent / "segments").glob("*.flac"))
+    files = sorted((output.parent / "segments").glob("*.m4a"))
     assert len(files) == 1
     rendered_audio = files[0].read_bytes()
 
@@ -948,7 +955,7 @@ def test_automatic_export_rebuilds_for_pacing_and_bitrate_without_regenerating_t
     assert web_render.render_book(session, {}, validate_audio=False, runtime_settings=runtime) == str(output)
     assert bitrates == [AAC_BITRATE_DEFAULT] * 2 + [other_bitrate] * 2
     assert generate == [{0}]
-    assert sorted((output.parent / "segments").glob("*.flac")) == files
+    assert sorted((output.parent / "segments").glob("*.m4a")) == files
     assert files[0].read_bytes() == rendered_audio
     assert len(list((tmp_path / "renders").iterdir())) == 1
     # Replacing word timings externally invalidates the assembled book.
