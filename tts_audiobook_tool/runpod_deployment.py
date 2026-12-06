@@ -19,6 +19,7 @@ _ENTRYPOINT = (
     "import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))",
 )
 _LEGACY_NATIVE_RELEASE = "a9f883a9de726fcb9287ee4c115bf67ad867aea370e5516f02f97cf14f0018c6"
+_LEGACY_SHARED_INSTALL_RELEASE = "9e4b4c30589a56da6f35ab27b1449462c31d1f381880edd31fe2ef7fc080014e"
 _MAX_LEGACY_BOOTSTRAP_BYTES = 8192
 
 
@@ -73,10 +74,10 @@ def matches_worker_release(endpoint: dict[str, Any]) -> bool:
 
 
 def matches_legacy_worker_release(endpoint: dict[str, Any]) -> bool:
-    """Identify the original native installer by its image, command and release fingerprint."""
+    """Identify a previously supported worker by its image, command and release fingerprint."""
     image = endpoint.get("image")
     env = endpoint.get("env")
-    if image != _IMAGE or not isinstance(env, dict) or env.get("AUDIOBOOK_WORKER_RELEASE") != _LEGACY_NATIVE_RELEASE:
+    if image != _IMAGE or not isinstance(env, dict):
         return False
     if not all(isinstance(key, str) and isinstance(value, str) for key, value in env.items()):
         return False
@@ -87,7 +88,9 @@ def matches_legacy_worker_release(endpoint: dict[str, Any]) -> bool:
     if entrypoint != list(_ENTRYPOINT) or len(cmd) != 4 or not all(isinstance(arg, str) for arg in cmd):
         return False
     encoded, commit, source_hash, release = cmd
-    if (commit != _SOURCE_COMMIT or source_hash != _SOURCE_HASH or release != _LEGACY_NATIVE_RELEASE
+    if (commit != _SOURCE_COMMIT or source_hash != _SOURCE_HASH
+            or release != env.get("AUDIOBOOK_WORKER_RELEASE")
+            or release not in (_LEGACY_NATIVE_RELEASE, _LEGACY_SHARED_INSTALL_RELEASE)
             or len(encoded) > 2 * _MAX_LEGACY_BOOTSTRAP_BYTES):
         return False
     try:
@@ -98,4 +101,4 @@ def matches_legacy_worker_release(endpoint: dict[str, Any]) -> bool:
     if not decoder.eof or decoder.unused_data:
         return False
     fingerprint = sha256(b"\0".join((image.encode(), commit.encode(), source_hash.encode(), source)))
-    return fingerprint.hexdigest() == _LEGACY_NATIVE_RELEASE
+    return fingerprint.hexdigest() == release
