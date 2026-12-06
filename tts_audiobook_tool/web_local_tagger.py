@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 import json
 from secrets import randbelow
+from threading import Event
 from time import monotonic
 
 from pydantic_core import from_json
@@ -75,6 +76,8 @@ class LocalQwen:
     def __init__(
         self, http: requests.Session, log: Callable[[str], None],
         *, thinking: str = DEFAULT_LOCAL_THINKING, on_activity: Callable[[str], None] | None = None,
+        cancel_event: Event | None = None, chat_timeout: tuple[float, float] | None = None,
+        output_token_limit: int | None = None,
     ):
         if thinking not in ("medium", "off"):
             raise LocalTaggerError("Choose Medium or Off for local Qwen thinking.")
@@ -82,10 +85,24 @@ class LocalQwen:
         self.http = http
         self.log = log
         self.on_activity = on_activity
+        self.cancel_event = cancel_event
+        self.chat_timeout = chat_timeout or _CHAT_TIMEOUT
+        self.chat_idle_message = (
+            _CHAT_IDLE_MESSAGE if self.chat_timeout == _CHAT_TIMEOUT
+            else f"Ollama sent no data for {self.chat_timeout[1]:g} seconds."
+        )
+        self.output_token_limit = output_token_limit
         self.used = False
 
+    def _check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise LocalTaggerError("Ollama analysis stopped.")
+
     def _post(self, route: str, **kwargs):
-        timeout = _CHAT_TIMEOUT if route == "/api/chat" else SPEAKER_ASSIGN_LLM_TIMEOUT
+        if route != "/api/generate":
+            self._check_cancelled()
+        bounded_unload = route == "/api/generate" and self.chat_timeout != _CHAT_TIMEOUT
+        timeout = self.chat_timeout if route == "/api/chat" or bounded_unload else SPEAKER_ASSIGN_LLM_TIMEOUT
         try:
             return self.http.post(
                 _OLLAMA + route, allow_redirects=False, timeout=timeout, **kwargs,
@@ -94,7 +111,7 @@ class LocalQwen:
             raise LocalTaggerError("Cannot reach Ollama at 127.0.0.1:11434. Start Ollama and retry.") from exc
         except requests.Timeout as exc:
             if route == "/api/chat":
-                raise LocalTaggerError(_CHAT_IDLE_MESSAGE) from exc
+                raise LocalTaggerError(self.chat_idle_message) from exc
             raise LocalTaggerError(f"Ollama timed out during {route}.") from exc
 
     def prepare(self) -> None:
@@ -114,6 +131,7 @@ class LocalQwen:
             last_progress = None
             try:
                 for line in response.iter_lines():
+                    self._check_cancelled()
                     if not line:
                         continue
                     update = json.loads(line)
@@ -136,6 +154,7 @@ class LocalQwen:
         raise LocalTaggerError("Ollama download ended before reporting success. Retry to resume.")
 
     def send(self, system: str, prompt: str) -> LlmRequestResult:
+        self._check_cancelled()
         if not self.used:
             self.prepare()
             self.used = True
@@ -168,6 +187,8 @@ class LocalQwen:
             "options": {"num_ctx": context_length, "temperature": 0.2, "seed": seed},
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         }
+        if self.output_token_limit is not None:
+            request["options"]["num_predict"] = self.output_token_limit
         with observe_prompt_reading(seed, self.on_activity) as stop_prefill:
             with self._post("/api/chat", stream=True, json=request) as response:
                 if response.status_code != 200:
@@ -179,7 +200,7 @@ class LocalQwen:
                         raise _ContextOverflow
                     raise LocalTaggerError(f"Local Qwen tagging failed (HTTP {response.status_code}). Check the Ollama log.")
                 result = self._read_chat(response, started, stop_prefill=stop_prefill)
-        if result.hit_output_limit:
+        if result.hit_output_limit and self.output_token_limit is None:
             raise _ContextOverflow
         return result
 
@@ -193,6 +214,7 @@ class LocalQwen:
         reading_prompt = True
         try:
             for line in response.iter_lines():
+                self._check_cancelled()
                 if not line:
                     continue
                 update = json.loads(line)
@@ -235,7 +257,7 @@ class LocalQwen:
         except requests.RequestException as exc:
             # Requests wraps urllib3's socket read timeout in ConnectionError during iteration.
             if isinstance(exc, requests.ReadTimeout) or (exc.args and isinstance(exc.args[0], ReadTimeoutError)):
-                raise LocalTaggerError(_CHAT_IDLE_MESSAGE) from exc
+                raise LocalTaggerError(self.chat_idle_message) from exc
             raise LocalTaggerError("The Ollama response was interrupted. Retry the analysis.") from exc
         raise LocalTaggerError("Ollama ended the chat before reporting completion.")
 
@@ -253,10 +275,15 @@ class LocalQwen:
 def local_qwen(
     log: Callable[[str], None], *, thinking: str = DEFAULT_LOCAL_THINKING,
     on_activity: Callable[[str], None] | None = None,
+    cancel_event: Event | None = None, chat_timeout: tuple[float, float] | None = None,
+    output_token_limit: int | None = None,
 ):
     with requests.Session() as http:
         http.trust_env = False
-        tagger = LocalQwen(http, log, thinking=thinking, on_activity=on_activity)
+        tagger = LocalQwen(
+            http, log, thinking=thinking, on_activity=on_activity,
+            cancel_event=cancel_event, chat_timeout=chat_timeout, output_token_limit=output_token_limit,
+        )
         try:
             yield tagger
         finally:

@@ -27,7 +27,7 @@ _LOCAL_SPEC_KEYS = {
 }
 _SERVER_SPEC_KEYS = {"file_tag", "default_output_sample_rate", "un_all_caps", "requirements_file_name", "ui", "substitutions", "max_random_seed"}
 _UI_KEYS = {"proper_name", "short_name", "voice_path_console", "voice_path_requestor", "project_links", "settings_note",
-            "voice_sample_max_duration_s", "instructions_message", "instructions_label",
+            "voice_sample_min_duration_s", "voice_sample_max_duration_s", "instructions_message", "instructions_label",
             "instructions_voice_variation_note", "preset_label"}
 # Local models declaring `requires_ffmpeg_libs` must also give these (see `Start.exit_on_missing_ffmpeg_libs`)
 _FFMPEG_LIBS_UI_KEYS = ("ffmpeg_libs_reason", "readme_install_section")
@@ -556,11 +556,15 @@ def parse_spec(entry: dict[str, Any]) -> TtsModelSpec:
                 "preset_label"):
         if key in ui:
             _field(ui, key, f"{where}.spec.ui", str)
-    if "voice_sample_max_duration_s" in ui:
-        duration = ui["voice_sample_max_duration_s"]
+    for key in ("voice_sample_min_duration_s", "voice_sample_max_duration_s"):
+        if key not in ui:
+            continue
+        duration = ui[key]
         if (isinstance(duration, bool) or not isinstance(duration, (int, float))
                 or not math.isfinite(duration) or duration <= 0):
-            _fail(f"{where}.spec.ui.voice_sample_max_duration_s", "expected a positive finite number")
+            _fail(f"{where}.spec.ui.{key}", "expected a positive finite number")
+    if ui.get("voice_sample_min_duration_s", 0) > ui.get("voice_sample_max_duration_s", math.inf):
+        _fail(f"{where}.spec.ui.voice_sample_min_duration_s", "minimum exceeds maximum")
     replacements = _field(meta, "substitutions", f"{where}.spec", list)
     if not all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(s, str) for s in pair) for pair in replacements):
         _fail(f"{where}.spec.substitutions", "expected [before, after] string pairs")

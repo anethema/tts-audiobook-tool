@@ -8,6 +8,7 @@ from threading import Event, Lock
 import gradio as gr
 
 from tts_audiobook_tool import web_tools
+from tts_audiobook_tool.web_book_documents import BOOK_DOCUMENT_SUFFIXES
 
 
 def build_tools_panel(*, event_options):
@@ -64,11 +65,11 @@ def build_tools_panel(*, event_options):
         if stoppable:
             cancel_button.click(stop, api_visibility="private", queue=False, show_progress="hidden")
 
-    with gr.Accordion("Convert EPUB to text", open=True):
-        epub = gr.File(label="EPUB", file_types=[".epub"])
+    with gr.Accordion("Convert a book file to text", open=True):
+        document = gr.File(label="Book file", file_types=list(BOOK_DOCUMENT_SUFFIXES))
         bind(
-            lambda values, dest, _, __: web_tools.epub_to_text(*values, dest, upload_root=epub.GRADIO_CACHE),
-            [epub], "Extract text", "Text file",
+            lambda values, dest, _, __: web_tools.book_document_to_text(*values, dest, upload_root=document.GRADIO_CACHE),
+            [document], "Extract text", "Text file",
         )
 
     with gr.Accordion("Concatenate audio files", open=False):
@@ -104,7 +105,7 @@ def build_tools_panel(*, event_options):
     with gr.Accordion("Enhance an existing audiobook", open=False):
         gr.Markdown("Synchronize the source text with the audio using the cached Whisper model on the CPU.")
         audiobook = gr.File(label="Audiobook audio", file_types=list(web_tools.AUDIO_SUFFIXES))
-        source_text = gr.File(label="Source text", file_types=[".epub", ".txt"])
+        source_text = gr.File(label="Source book file", file_types=list(BOOK_DOCUMENT_SUFFIXES))
         language = gr.Textbox(value="en", label="Language code")
         bind(
             lambda values, dest, cancel, progress: web_tools.enhance_audiobook(

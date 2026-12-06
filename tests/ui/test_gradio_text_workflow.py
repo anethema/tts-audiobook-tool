@@ -14,7 +14,7 @@ def test_gradio_text_search_and_edit_target_the_loaded_line():
     with gr.Blocks(analytics_enabled=False) as app:
         book = gr.State(None)
         source = TextImportPanel()
-        editor = SectionTextPanel()
+        editor = SectionTextPanel(source.document)
         summary = gr.Textbox(interactive=False)
         source.bind(event_options=events)
 
@@ -38,10 +38,14 @@ def test_gradio_text_search_and_edit_target_the_loaded_line():
     async def exercise():
         visibility = await trigger(source.source, "input", "manual")
         assert visibility[source.pasted_text]["visible"] is True
-        assert visibility[source.epub]["visible"] is False
+        assert visibility[source.document]["visible"] is False
+        visibility = await trigger(source.source, "input", "document")
+        assert visibility[source.document]["visible"] is True
+        assert visibility[source.pasted_text]["visible"] is False
+        assert editor.format_source is source.document
 
         imported = await trigger(
-            source.load, "click", "manual", None, None,
+            source.load, "click", "manual", None,
             "The rain fell. Rue closed the door.", "en", 40, "sentence", False,
         )
         assert imported[editor.line]["value"] == 0
@@ -93,18 +97,18 @@ def test_gradio_can_split_and_rejoin_sections_with_the_same_line_selected():
         with gr.Blocks(analytics_enabled=False) as app:
             book = gr.State(None)
             source = TextImportPanel()
-            editor = SectionTextPanel()
+            editor = SectionTextPanel(source.document)
 
             def load():
                 session = source.import_book(
-                    "manual", None, None, "Rain fell. The road flooded. Rue went home.", "en", 40, "sentence", False,
+                    "manual", None, "Rain fell. The road flooded. Rue went home.", "en", 40, "sentence", False,
                 )
                 return session, *editor.refresh(session)
 
             source.load.click(load, outputs=[book, *editor.refresh_outputs], **events)
             editor.bind(
                 book, book_changed=lambda session: (session,), changed_inputs=[], changed_outputs=[book],
-                event_options=events, source_epub=source.epub,
+                event_options=events,
             )
 
         state = SessionState(app)

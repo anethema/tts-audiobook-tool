@@ -169,6 +169,10 @@ class TestWebProjects(unittest.TestCase):
         epub_path.unlink()
         audio_path.unlink()
         saved = self._open(summary.project_id)
+        project_text_path = self.root / summary.project_id / PROJECT_TEXT_FILE_NAME
+        legacy_snapshot = json.loads(project_text_path.read_text(encoding="utf-8"))
+        del legacy_snapshot["web_project"]["source_document"]
+        project_text_path.write_text(json.dumps(legacy_snapshot), encoding="utf-8")
         reopened = self._open(summary.project_id)
         self.assertEqual(saved.summary, summary)
         self.assertEqual(book_to_project_text_json_dict(saved.session.book), book_to_project_text_json_dict(self.book))
@@ -182,10 +186,11 @@ class TestWebProjects(unittest.TestCase):
         self.assertEqual(saved.narrator.reference_path, saved.voices["RUE"].reference_path)
         self.assertEqual(Path(saved.narrator.reference_path).read_bytes(), b"audio upload")
         self.assertEqual(Path(saved.source_epub).read_bytes(), b"EPUB upload")
+        self.assertEqual(saved.source_document, saved.source_epub)
+        self.assertEqual(reopened.source_document, saved.source_document)
         self.assertEqual(saved.session.project_dir, reopened.session.project_dir)
         self.assertNotEqual(saved.session.attribution_dir, reopened.session.attribution_dir)
 
-        project_text_path = self.root / summary.project_id / PROJECT_TEXT_FILE_NAME
         saved_book = load_book_from_project_text_file(str(project_text_path))
         self.assertIsInstance(saved_book, Book)
         self.assertEqual(book_to_project_text_json_dict(saved_book), book_to_project_text_json_dict(self.book))
@@ -217,7 +222,7 @@ class TestWebProjects(unittest.TestCase):
         self.assertEqual(saved.model_options, {})
         self.assertFalse(saved.performance_cues)
         self.assertFalse(saved.character_voices)
-        self.assertFalse(saved.analyze_performance_cues)
+        self.assertTrue(saved.analyze_performance_cues)
         self.assertEqual(saved.session.attribution_notice, "")
 
     def test_delivery_settings_survive_save_and_can_be_disabled_independently(self):

@@ -13,6 +13,7 @@ from tts_audiobook_tool.tts_models.tts_model_type import TtsModelType
 from tts_audiobook_tool.web_model_options import voice_presets_for
 from tts_audiobook_tool.web_models import ModelRunError, preview_model_reference, transcribe_model_reference
 from tts_audiobook_tool.web_render import RenderVoice, WebRenderError
+from tts_audiobook_tool.web_series_cast import SeriesCastError, scoped_voice_choices, scoped_voice_labels
 from tts_audiobook_tool.web_voices import (
     WebVoiceError, create_voice, delete_voice, list_voices, load_voice, move_voice, save_voice,
 )
@@ -70,28 +71,31 @@ class VoicePanel:
         self.model_presets = {}
         self.preset_choices = {}
 
-        gr.Markdown("## Voice settings")
-        gr.Markdown("Used for the narrator, text samples and voice chat.")
+        gr.Markdown("## Narrator voice", elem_classes="studio-card-heading")
+        gr.Markdown("Also used by text samples and voice chat.", elem_classes="voice-reference-description")
         self.selected = gr.Dropdown(label="Saved voice", choices=[], interactive=True)
-        with gr.Row():
-            self.move_up = gr.Button("Move up", size="sm", min_width=75, interactive=False)
-            self.move_down = gr.Button("Move down", size="sm", min_width=85, interactive=False)
-            self.remove = gr.Button("Remove voice", size="sm", min_width=100, interactive=False)
-        self.name = gr.Textbox(label="Voice name")
-        with gr.Row():
-            self.add = gr.Button("Add to library", size="sm", min_width=100)
-            self.save = gr.Button("Save voice", size="sm", min_width=80, interactive=False)
-            self.new = gr.Button("New voice", size="sm", min_width=80)
-        self.library_status = gr.Textbox(label="Voice library status", interactive=False, visible=False)
         self.reference = gr.Audio(
             sources=["upload", "microphone"], type="filepath", label="Reference audio", editable=False, buttons=[],
+            elem_id="narrator-reference",
         )
-        self.clear = gr.Button("Clear reference", size="sm")
-        self.transcript = gr.Textbox(label="Reference transcript", lines=2, interactive=True)
         self.transcript_status = gr.Textbox(label="Transcription status", interactive=False, visible=False)
-        with gr.Accordion("Transcription settings", open=False):
+        with gr.Accordion("Reference transcript", open=False):
+            self.transcript = gr.Textbox(label="Reference transcript", lines=2, interactive=True)
             self.language = gr.Textbox(value="en", label="Reference language code")
-            self.retry = gr.Button("Retry transcription", size="sm")
+            with gr.Row():
+                self.retry = gr.Button("Retry transcription", size="sm", min_width=105)
+                self.clear = gr.Button("Clear reference", size="sm", min_width=105)
+        with gr.Accordion("Manage voice library", open=False):
+            self.name = gr.Textbox(label="Voice name")
+            with gr.Row():
+                self.add = gr.Button("Add to library", size="sm", min_width=100)
+                self.save = gr.Button("Save voice", size="sm", min_width=80, interactive=False)
+                self.new = gr.Button("New voice", size="sm", min_width=80)
+            with gr.Row():
+                self.move_up = gr.Button("Move up", size="sm", min_width=75, interactive=False)
+                self.move_down = gr.Button("Move down", size="sm", min_width=85, interactive=False)
+                self.remove = gr.Button("Remove voice", size="sm", min_width=100, interactive=False)
+        self.library_status = gr.Textbox(label="Voice library status", interactive=False, visible=False)
         with gr.Accordion("Trim reference", open=False):
             with gr.Row():
                 self.trim_start = gr.Number(value=0, minimum=0, step=0.01, label="Start (seconds)", min_width=130)
@@ -184,41 +188,49 @@ class VoicePanel:
     def reset_selection(self):
         return gr.update(value=None), *(gr.update(interactive=False) for _ in self.library_buttons)
 
-    def refresh(self, selected=None, cast_selected=None) -> tuple:
+    def cast_choices(self, selected, series):
+        choices = [(item.name, item.voice_id) for item in list_voices()]
+        return scoped_voice_choices(choices, scoped_voice_labels(series, choices), selected)
+
+    def refresh(self, selected=None, cast_selected=None, *, series=None) -> tuple:
         choices = [(item.name, item.voice_id) for item in list_voices()]
         valid_ids = {voice_id for _, voice_id in choices}
         selected = selected if selected in valid_ids else None
         selected_index = next((i for i, (_, voice_id) in enumerate(choices) if voice_id == selected), None)
+        labels = scoped_voice_labels(series, choices)
         return (
-            gr.update(choices=choices, value=selected),
+            gr.update(choices=scoped_voice_choices(choices, labels, selected), value=selected),
             gr.update(interactive=selected is not None), gr.update(interactive=selected is not None),
             gr.update(interactive=selected_index is not None and selected_index > 0),
             gr.update(interactive=selected_index is not None and selected_index < len(choices) - 1),
-            gr.update(choices=choices, value=cast_selected if cast_selected in valid_ids else None),
+            gr.update(
+                choices=scoped_voice_choices(choices, labels, cast_selected),
+                value=cast_selected if cast_selected in valid_ids else None,
+            ),
         )
 
-    def bind(self, app, cast_selector, *, event_options):
+    def bind(self, app, cast_selector, *, series_scope, event_options):
         refresh_outputs = [*self.selection_outputs, cast_selector]
         library_outputs = [*refresh_outputs, self.library_status]
         selection_outputs = [*self.outputs, *library_outputs]
 
-        def refresh_library():
+        def refresh_library(selected, cast_selected, series):
             try:
-                return *self.refresh(), voice_status()
-            except WebVoiceError as exc:
+                return *self.refresh(selected, cast_selected, series=series), voice_status()
+            except (SeriesCastError, WebVoiceError) as exc:
                 return *(gr.skip() for _ in refresh_outputs), voice_status(str(exc))
 
-        def select_voice(selected, cast_selected):
+        def select_voice(selected, cast_selected, series):
             try:
                 fields = self.show(load_voice(selected).voice if selected else RenderVoice())
-                return *fields, *self.refresh(selected, cast_selected), voice_status()
-            except (WebVoiceError, OSError) as exc:
+                return *fields, *self.refresh(selected, cast_selected, series=series), voice_status()
+            except (SeriesCastError, WebVoiceError, OSError) as exc:
                 return (
                     *(gr.skip() for _ in self.outputs), *self.reset_selection(), gr.skip(),
-                    voice_status(str(exc) if isinstance(exc, WebVoiceError) else "Could not open the saved reference."),
+                    voice_status("Could not open the saved reference." if isinstance(exc, OSError) else str(exc)),
                 )
 
-        def adjust_library(operation, selected, cast_selected, *fields):
+        def adjust_library(operation, selected, cast_selected, series, *fields):
             try:
                 if operation == "add":
                     summary = create_voice(self.snapshot(*fields), upload_root=self.reference.GRADIO_CACHE)
@@ -233,17 +245,20 @@ class VoicePanel:
                 else:
                     move_voice(selected or "", operation)
                     message = "Voice order updated."
-                return *self.refresh(selected, cast_selected), voice_status(message)
-            except (WebRenderError, WebVoiceError) as exc:
+                return *self.refresh(selected, cast_selected, series=series), voice_status(message)
+            except (SeriesCastError, WebRenderError, WebVoiceError) as exc:
                 return *(gr.skip() for _ in refresh_outputs), voice_status(str(exc))
 
-        app.load(refresh_library, outputs=library_outputs, **event_options)
-        selection_inputs = [self.selected, cast_selector]
+        selection_inputs = [self.selected, cast_selector, series_scope]
+        gr.on([app.load, series_scope.change], refresh_library, selection_inputs, library_outputs, **event_options)
         self.selected.input(select_voice, selection_inputs, selection_outputs, **event_options)
-        self.new.click(lambda cast_id: select_voice(None, cast_id), [cast_selector], selection_outputs, **event_options)
+        self.new.click(
+            lambda cast_id, series: select_voice(None, cast_id, series),
+            [cast_selector, series_scope], selection_outputs, **event_options,
+        )
         self.add.click(
-            lambda role, *fields: adjust_library("add", None, role, *fields),
-            [cast_selector, *self.inputs], library_outputs, **event_options,
+            lambda role, series, *fields: adjust_library("add", None, role, series, *fields),
+            [cast_selector, series_scope, *self.inputs], library_outputs, **event_options,
         )
         self.save.click(
             lambda voice_id, role, *fields: adjust_library("save", voice_id, role, *fields),
@@ -251,7 +266,7 @@ class VoicePanel:
         )
         for button, operation in ((self.remove, "delete"), (self.move_up, -1), (self.move_down, 1)):
             button.click(
-                lambda voice_id, role, op=operation: adjust_library(op, voice_id, role),
+                lambda voice_id, role, series, op=operation: adjust_library(op, voice_id, role, series),
                 selection_inputs, library_outputs, **event_options,
             )
 

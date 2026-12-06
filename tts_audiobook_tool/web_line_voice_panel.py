@@ -9,6 +9,7 @@ from tts_audiobook_tool.web_backend import WebBackendError
 from tts_audiobook_tool.web_line_voices import (
     line_voice_page_count, line_voice_rows, line_voice_sections, set_line_voice,
 )
+from tts_audiobook_tool.web_series_cast import SeriesCastError, scoped_voice_choices, scoped_voice_labels
 from tts_audiobook_tool.web_voices import WebVoiceError, list_voices, load_voice
 
 
@@ -35,7 +36,7 @@ class LineVoicePanel:
             self.workspace = gr.State(None)
             self.is_open = gr.State(False)
 
-    def bind(self, app: gr.Blocks, book: gr.State, *, event_options):
+    def bind(self, app: gr.Blocks, book: gr.State, *, event_options, series_scope=None):
         def show_page(session, section, page=1, *, offset=0):
             pages = line_voice_page_count(session, section)
             page = max(1, min((page or 1) + offset, pages))
@@ -82,10 +83,11 @@ class LineVoicePanel:
         def open_panel(session, section, page):
             return {self.is_open: True, **show_section_choices(session, section, page)}
 
-        def refresh_voices(selected=None):
+        def refresh_voices(selected=None, series=None):
             try:
                 choices = [(voice.name, voice.voice_id) for voice in list_voices()]
-            except WebVoiceError as error:
+                choices = scoped_voice_choices(choices, scoped_voice_labels(series, choices), selected)
+            except (SeriesCastError, WebVoiceError) as error:
                 return gr.skip(), gr.update(value=str(error), visible=True)
             selected = selected if selected in {voice_id for _, voice_id in choices} else None
             return gr.update(choices=choices, value=selected), gr.skip()
@@ -127,8 +129,13 @@ class LineVoicePanel:
         self.next_page.click(partial(show_page, offset=1), page_inputs, page_outputs, **event_options)
         self.lines.input(choose_line, self.lines, self.ranges, **event_options)
         voice_outputs = [self.voice, self.status]
-        app.load(refresh_voices, outputs=voice_outputs, **event_options)
-        gr.on([self.panel.expand, self.voice.focus], refresh_voices, self.voice, voice_outputs, **event_options)
+        voice_events = [self.panel.expand, self.voice.focus]
+        voice_inputs = [self.voice]
+        if series_scope is not None:
+            voice_events.append(series_scope.change)
+            voice_inputs.append(series_scope)
+        app.load(refresh_voices, voice_inputs, voice_outputs, **event_options)
+        gr.on(voice_events, refresh_voices, voice_inputs, voice_outputs, **event_options)
 
         # A successful edit triggers book.change, which refreshes the visible page once.
         outputs = [book, self.status]

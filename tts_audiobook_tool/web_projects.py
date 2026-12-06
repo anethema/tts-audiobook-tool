@@ -72,7 +72,8 @@ class SavedProject:
     auto_concat: bool = True
     performance_cues: bool = False
     character_voices: bool = False
-    analyze_performance_cues: bool = False
+    analyze_performance_cues: bool = True
+    source_document: str | None = None
 
 
 def list_projects(*, root: str | os.PathLike[str] | None = None) -> list[ProjectSummary]:
@@ -133,6 +134,7 @@ def create_project(
         voices: dict[str, RenderVoice],
         model_id: str,
         source_epub: str | None = None,
+        source_document: str | None = None,
         validate_audio: bool = True,
         batch_size: int = 1,
         model_options: dict[str, dict[str, object]] | None = None,
@@ -141,13 +143,14 @@ def create_project(
         auto_concat: bool = True,
         performance_cues: bool = False,
         character_voices: bool = False,
-        analyze_performance_cues: bool = False,
+        analyze_performance_cues: bool = True,
         root: str | os.PathLike[str] | None = None,
 ) -> ProjectSummary:
     printable = "".join(char if char.isprintable() and char not in "/\\" else " " for char in (name or ""))
     name = " ".join(printable.split())
     if not name or len(name) > 100:
         raise WebProjectError("Enter a project name of up to 100 characters.")
+    document = _document_source(source_document, source_epub)
 
     with _LOCK:
         directory = _project_root(root, create=True)
@@ -158,7 +161,7 @@ def create_project(
             raise WebProjectError("Could not create a project directory.") from None
         try:
             return _save_snapshot(
-                project_dir, name, session, narrator, voices, model_id, source_epub, validate_audio, batch_size,
+                project_dir, name, session, narrator, voices, model_id, document, validate_audio, batch_size,
                 model_options={} if model_options is None else model_options,
                 strictness=strictness, max_retries=max_retries, auto_concat=auto_concat,
                 performance_cues=performance_cues, character_voices=character_voices,
@@ -178,6 +181,7 @@ def save_project(
         voices: dict[str, RenderVoice],
         model_id: str,
         source_epub: str | None = None,
+        source_document: str | None = None,
         validate_audio: bool = True,
         batch_size: int = 1,
         model_options: dict[str, dict[str, object]] | None = None,
@@ -191,14 +195,15 @@ def save_project(
 ) -> ProjectSummary:
     with _LOCK:
         project_dir = _find_project(project_id, root)
-        _, previous = _read_snapshot(project_dir)
+        snapshot, previous = _read_snapshot(project_dir)
         name = _summary(project_id, previous).name
-        if source_epub is None:
-            source_epub = _read_asset(project_dir, previous.get("source_epub"))
+        document = _document_source(source_document, source_epub)
+        if document is None and session.book.text_source_kind == snapshot.get("text_source_kind", ""):
+            document = _read_asset(project_dir, previous.get("source_document", previous.get("source_epub")))
         if model_options is None:
             model_options = previous.get("model_options", {})
         return _save_snapshot(
-            project_dir, name, session, narrator, voices, model_id, source_epub, validate_audio, batch_size,
+            project_dir, name, session, narrator, voices, model_id, document, validate_audio, batch_size,
             model_options=model_options,
             strictness=previous.get("strictness", "") if strictness is None else strictness,
             max_retries=previous.get("max_retries", PROJECT_MAX_RETRIES_DEFAULT) if max_retries is None else max_retries,
@@ -206,7 +211,7 @@ def save_project(
             performance_cues=previous.get("performance_cues", False) if performance_cues is None else performance_cues,
             character_voices=previous.get("character_voices", False) if character_voices is None else character_voices,
             analyze_performance_cues=(
-                previous.get("analyze_performance_cues", False)
+                previous.get("analyze_performance_cues", True)
                 if analyze_performance_cues is None else analyze_performance_cues
             ),
         )
@@ -238,7 +243,8 @@ def _decode_snapshot(project_dir: Path, snapshot: dict, metadata: dict, render_d
             speaker_id: _read_voice(project_dir, voice)
             for speaker_id, voice in metadata["voices"].items()
         }
-        source_epub = _read_asset(project_dir, metadata.get("source_epub"))
+        source_document = _read_asset(project_dir, metadata.get("source_document", metadata.get("source_epub")))
+        source_epub = source_document if source_document and Path(source_document).suffix.lower() == ".epub" else None
         model_id = metadata["model_id"]
         validate_audio = metadata.get("validate_audio", True)
         batch_size = metadata.get("batch_size", 1)
@@ -255,7 +261,7 @@ def _decode_snapshot(project_dir: Path, snapshot: dict, metadata: dict, render_d
         auto_concat = metadata.get("auto_concat", True)
         performance_cues = metadata.get("performance_cues", False)
         character_voices = metadata.get("character_voices", False)
-        analyze_performance_cues = metadata.get("analyze_performance_cues", False)
+        analyze_performance_cues = metadata.get("analyze_performance_cues", True)
         _check_generation_settings(strictness, max_retries, auto_concat)
         if project_language is not None and not isinstance(project_language, str):
             raise ValueError
@@ -292,7 +298,7 @@ def _decode_snapshot(project_dir: Path, snapshot: dict, metadata: dict, render_d
     return SavedProject(
         summary, session, narrator, voices, model_id, source_epub, validate_audio, batch_size,
         model_options, strictness, max_retries, auto_concat, performance_cues, character_voices,
-        analyze_performance_cues,
+        analyze_performance_cues, source_document,
     )
 
 
@@ -302,6 +308,12 @@ def _check_generation_settings(strictness: str, retries: int, auto_concat: bool)
         raise ValueError("Choose valid validation tolerance, retry count and export settings.")
 
 
+def _document_source(source_document: str | None, source_epub: str | None) -> str | None:
+    if source_epub is not None and Path(source_epub).suffix.lower() != ".epub":
+        raise WebProjectError("Choose an EPUB file for the project source.")
+    return source_document if source_document is not None else source_epub
+
+
 def _save_snapshot(
         project_dir: Path,
         name: str,
@@ -309,7 +321,7 @@ def _save_snapshot(
         narrator: RenderVoice,
         voices: dict[str, RenderVoice],
         model_id: str,
-        source_epub: str | None,
+        source_document: str | None,
         validate_audio: bool,
         batch_size: int,
         *,
@@ -338,8 +350,11 @@ def _save_snapshot(
             raise OSError
     except OSError:
         raise WebProjectError("Could not open the saved project’s assets folder.") from None
-    if source_epub is not None and Path(source_epub).suffix.lower() != ".epub":
-        raise WebProjectError("Choose an EPUB file for the project source.")
+    if source_document is not None:
+        from tts_audiobook_tool.web_book_documents import BOOK_DOCUMENT_SUFFIXES
+
+        if Path(source_document).suffix.lower() not in BOOK_DOCUMENT_SUFFIXES:
+            raise WebProjectError("Choose a supported book document for the project source.")
     if not isinstance(validate_audio, bool) or type(batch_size) is not int or batch_size < 1:
         raise WebProjectError("Choose a valid audio validation setting and batch size.")
     if type(performance_cues) is not bool or type(analyze_performance_cues) is not bool:
@@ -360,12 +375,14 @@ def _save_snapshot(
         return data
 
     summary = ProjectSummary(project_dir.name, name, session.book.title, updated)
+    source_asset = copy_asset(assets, source_document) if source_document else None
     settings = {
         "version": 1,
         "name": name,
         "book_title": summary.book_title,
         "updated": updated,
-        "source_epub": copy_asset(assets, source_epub) if source_epub else None,
+        "source_document": source_asset,
+        "source_epub": source_asset if source_asset and Path(source_asset).suffix == ".epub" else None,
         "model_id": model_id or "",
         "validate_audio": validate_audio,
         "batch_size": batch_size,

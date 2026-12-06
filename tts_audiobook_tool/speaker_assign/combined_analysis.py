@@ -37,9 +37,16 @@ Reuse established character IDs, including when they appear under a title or
 alias. If a character lists merged_ids, use their current id for those former
 IDs. Keep different characters distinct even if they share a title or name.
 Add any newly identifiable speaking character, or update a known character
-with useful aliases and a short clue about their identity. Refer to new
-characters by the IDs in your reply. Use uppercase IDs with underscores and
-digits. Treat a first-person narrator as a speaking character when appropriate.
+with useful aliases and a short clue about their identity. Use the main name
+in name and put nicknames, titles, and other forms in aliases. When the
+passage clearly establishes an ordinary primary name for a known character
+whose current name is a nickname, title, or placeholder, return their current
+id and name and add an optional preferred_name field with the primary name.
+Use preferred_name for a more complete personal name when clearly established.
+Keep shorter forms, generic descriptions, and secret identities in aliases.
+Refer to new characters by the IDs in your reply. Use uppercase IDs with
+underscores and digits. Treat a first-person narrator as a speaking character
+when appropriate.
 Use OTHER:unidentified female or OTHER:unidentified male for unnamed speakers
 whose gender is apparent, UNKNOWN when the speaker cannot be inferred, and
 NOT_SPEECH for quoted titles, signs, and other material that is not dialogue.
@@ -107,8 +114,14 @@ When there are no numbered quotes, only return the requested character voices
 and use empty "characters", "speakers" and "uncertain" fields. Return only JSON."""
 
 _CONTEXT_CHARS = 1_200
+_MAX_PREFERRED_NAME_CHARS = 120
 _DUPLICATE = object()
 _VOICE_GENDERS = frozenset({"female", "male", "nonbinary", "unknown"})
+_NAME_WORDS = re.compile(r"[^\W_]+")
+_PLACEHOLDER_NAME = re.compile(
+    r"(?:a|an|the) |(?:unnamed|unidentified|unknown)\b|"
+    r"(?:narrator|speaker|man|woman|boy|girl|stranger|guard|captain|officer|doctor)$"
+)
 _FALLBACK_LABELS = {
     "UNKNOWN": "UNKNOWN",
     "NOT_SPEECH": "NOT_SPEECH",
@@ -295,6 +308,39 @@ def _contains_duplicate_keys(value: object) -> bool:
     return value is _DUPLICATE
 
 
+def _merge_character_update(
+        target: RosterCharacter, entry: RosterCharacter, preferred_name: object,
+        characters: Mapping[str, RosterCharacter],
+) -> RosterCharacter:
+    merged = RosterUtil.merge_character(target, entry)
+    current_key = name_key(target.name)
+    if (
+        target.id != entry.id
+        or current_key != name_key(entry.name)
+        or not isinstance(preferred_name, str)
+        or len(preferred_name) > _MAX_PREFERRED_NAME_CHARS
+        or not preferred_name.isprintable()
+    ):
+        return merged
+
+    preferred_name = " ".join(preferred_name.split())
+    preferred_key = name_key(preferred_name)
+    if not any(char.isalpha() for char in preferred_name) or _PLACEHOLDER_NAME.match(preferred_key):
+        return merged
+    preferred_words = set(_NAME_WORDS.findall(preferred_key))
+    current_words = set(_NAME_WORDS.findall(current_key))
+    if preferred_words <= current_words or (
+        len(preferred_words) == 1 and len(current_words) > 1 and not _PLACEHOLDER_NAME.match(current_key)
+    ):
+        return merged
+    if any(other.id != target.id and preferred_key in other.name_keys() for other in characters.values()):
+        return merged
+
+    primary_keys = {current_key, preferred_key}
+    aliases = (target.name, *(alias for alias in merged.aliases if name_key(alias) not in primary_keys))
+    return replace(merged, name=preferred_name, aliases=aliases)
+
+
 def _merge_roster(roster: Roster, value: dict) -> tuple[Roster, dict[str, str]]:
     raw_characters = value.get("characters")
     if not isinstance(raw_characters, list):
@@ -331,7 +377,9 @@ def _merge_roster(roster: Roster, value: dict) -> tuple[Roster, dict[str, str]]:
         canonical_id = target.id if target else entry.id
         canonical_ids[entry.id] = canonical_id
         entry = replace(entry, is_narrator=entry.is_narrator and narrator_id in (None, canonical_id))
-        characters[canonical_id] = RosterUtil.merge_character(target, entry) if target else entry
+        characters[canonical_id] = (
+            _merge_character_update(target, entry, raw.get("preferred_name"), characters) if target else entry
+        )
         if entry.is_narrator:
             narrator_id = canonical_id
 

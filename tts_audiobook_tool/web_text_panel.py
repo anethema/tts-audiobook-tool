@@ -11,8 +11,9 @@ from tts_audiobook_tool.constants import MAX_WORDS_PER_SEGMENT_DEFAULT, MAX_WORD
 from tts_audiobook_tool.constants_config import PROJECT_DEFAULT_SEGMENTATION_STRATEGY
 from tts_audiobook_tool.speaker_assign.utterance_util import UtteranceUtil
 from tts_audiobook_tool.web_backend import BookSession, WebBackendError
+from tts_audiobook_tool.web_book_documents import BOOK_DOCUMENT_SUFFIXES
 from tts_audiobook_tool.web_text import (
-    adjacent_section, can_join_line, change_line, change_section, import_book_text, reapply_browser_formatting,
+    adjacent_section, can_join_line, change_line, change_section, import_browser_book, reapply_browser_formatting,
     resegment_book, section_lines,
     set_project_language, set_titles, set_word_substitutions,
 )
@@ -36,19 +37,20 @@ def _segmentation_controls(language_label):
 class TextImportPanel:
     def __init__(self):
         self.source = gr.Radio(
-            choices=[("EPUB file", "epub"), ("TXT file", "plain_text"), ("Paste text", "manual")],
-            value="epub", label="Book text source",
+            choices=[("Upload document", "document"), ("Paste text", "manual")],
+            value="document", label="Book text source",
         )
-        self.epub = gr.File(label="DRM-free EPUB", file_types=[".epub"], height=100)
-        self.text_file = gr.File(label="UTF-8 TXT", file_types=[".txt"], height=100, visible=False)
+        self.document = gr.File(
+            label="Book document", file_types=list(BOOK_DOCUMENT_SUFFIXES), height=92, elem_classes="studio-import-file",
+        )
         self.pasted_text = gr.Textbox(label="Book text", lines=8, visible=False)
+        self.load = gr.Button("Import book text")
         with gr.Accordion("Segmentation settings", open=False):
             self.language, self.max_words, self.strategy, self.dialogue = _segmentation_controls("Book language code")
-        self.load = gr.Button("Import book text")
         self.settings_outputs = [self.language, self.max_words, self.strategy, self.dialogue]
-        self.inputs = [self.source, self.epub, self.text_file, self.pasted_text, *self.settings_outputs]
+        self.inputs = [self.source, self.document, self.pasted_text, *self.settings_outputs]
 
-    import_book = staticmethod(import_book_text)
+    import_book = staticmethod(import_browser_book)
 
     @staticmethod
     def restore_settings(session: BookSession) -> tuple:
@@ -57,10 +59,10 @@ class TextImportPanel:
 
     def bind(self, *, event_options):
         def select_source(source):
-            return tuple(gr.update(visible=source == choice) for choice in ("epub", "plain_text", "manual"))
+            return tuple(gr.update(visible=source == choice) for choice in ("document", "manual"))
 
         self.source.input(
-            select_source, self.source, [self.epub, self.text_file, self.pasted_text],
+            select_source, self.source, [self.document, self.pasted_text],
             show_progress="hidden", **event_options,
         )
 
@@ -75,7 +77,7 @@ def _excerpt(text: str) -> str:
 
 
 class SectionTextPanel:
-    def __init__(self):
+    def __init__(self, formatting_upload: gr.File | None = None):
         with gr.Accordion("Review and edit text", open=False, visible=False) as panel:
             self.section = gr.Dropdown(label="Book section", choices=[], interactive=True)
             with gr.Row():
@@ -113,9 +115,15 @@ class SectionTextPanel:
                     row_count=1, column_count=2, interactive=True,
                 )
                 self.apply_substitutions = gr.Button("Apply pronunciation substitutions", size="sm")
-            with gr.Accordion("EPUB display formatting", open=False):
-                self.format_source = gr.File(label="Replacement source EPUB (optional)", file_types=[".epub"])
-                self.refresh_format = gr.Button("Reapply EPUB formatting", size="sm")
+            with gr.Accordion("Display formatting", open=False):
+                if formatting_upload is None:
+                    formatting_upload = gr.File(label="Formatted book document", file_types=list(BOOK_DOCUMENT_SUFFIXES))
+                else:
+                    gr.Markdown(
+                        "Use the imported document or choose an EPUB, DOCX, Markdown or HTML replacement under **Book document**."
+                    )
+                self.format_source = formatting_upload
+                self.refresh_format = gr.Button("Reapply document formatting", size="sm")
             self.status = gr.Textbox(label="Text edit status", interactive=False, visible=False)
             self.line_token = gr.Textbox(visible=False)
         self.panel = panel
@@ -200,7 +208,7 @@ class SectionTextPanel:
             *self._match_lines(session, section, preferred=line), *self._settings_values(session, section), _status(message),
         )
 
-    def bind(self, book, *, book_changed, changed_inputs, changed_outputs, event_options, source_epub=None):
+    def bind(self, book, *, book_changed, changed_inputs, changed_outputs, event_options, source_document=None):
         self.section.input(
             lambda session, section: (
                 "", *self._match_lines(session, section), *self._section_title_values(session, section), _status(),
@@ -331,7 +339,7 @@ class SectionTextPanel:
             if session is None:
                 return status_only("Import book text first.")
             source, context = selected_source, fields
-            if source_epub is not None:
+            if source_document is not None:
                 source = selected_source or fields[0]
                 context = fields[1:]
             try:
@@ -340,7 +348,7 @@ class SectionTextPanel:
                 return status_only(str(exc))
             return *book_changed(updated, *context), *self.refresh(updated, section, line, message)
 
-        sources = [self.format_source] if source_epub is None else [self.format_source, source_epub]
+        sources = [self.format_source] if source_document is None else [self.format_source, source_document]
         self.refresh_format.click(
             reapply_format, [book, self.section, self.line, *sources, *changed_inputs], outputs, **event_options,
         )

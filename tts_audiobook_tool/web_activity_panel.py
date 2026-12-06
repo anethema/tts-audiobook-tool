@@ -1,6 +1,7 @@
 """Session-scoped console output and audiobook progress for the browser."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from html import escape
@@ -9,14 +10,16 @@ import re
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
+from weakref import ReferenceType, WeakValueDictionary
 
 import gradio as gr
 
 from tts_audiobook_tool.util import duration_string, format_eta_duration
 
 if TYPE_CHECKING:
+    from tts_audiobook_tool.app_types import Book
     from tts_audiobook_tool.generation_events import BookRenderTelemetry
+    from tts_audiobook_tool.web_backend import BookSession
 
 
 CONSOLE_LIMIT = 40_000
@@ -32,10 +35,19 @@ ACTIVITY_CSS = """
 
 
 @dataclass(frozen=True)
+class BookDownload:
+    project_dir: str
+    book: ReferenceType[Book]
+    source: str
+    cached: str
+
+
+@dataclass(frozen=True)
 class BookActivity:
     label: str
     telemetry: BookRenderTelemetry | None = None
     ended: bool = False
+    download: BookDownload | None = None
 
     def html(self) -> str:
         progress = self.telemetry
@@ -147,10 +159,10 @@ class SessionActivity:
             self._book = BookActivity(label, value)
             self._book_version += 1
 
-    def finish_book(self, label: str) -> None:
+    def finish_book(self, label: str, *, download: BookDownload | None = None) -> None:
         with self._lock:
             telemetry = self._book.telemetry if self._book else None
-            self._book = BookActivity(label, telemetry, ended=True)
+            self._book = BookActivity(label, telemetry, ended=True, download=download)
             self._book_version += 1
 
     def update_analysis(
@@ -185,6 +197,12 @@ class SessionActivity:
             else:
                 analysis = gr.skip()
         return console, progress, analysis, current if current != versions else gr.skip()
+
+    def completed_download(self, version: int) -> BookDownload | None:
+        with self._lock:
+            if self._book is not None and version == self._book_version:
+                return self._book.download
+        return None
 
 
 class ActivityPanel:
@@ -226,7 +244,10 @@ class ActivityPanel:
             self._sessions.pop(session_id, None)
             self._browser_ids.pop(session_id, None)
 
-    def bind(self, app: gr.Blocks, progress: gr.HTML, analysis_progress: gr.HTML) -> None:
+    def bind(
+        self, app: gr.Blocks, progress: gr.HTML, analysis_progress: gr.HTML, book: gr.State, *,
+        download_outputs: list[gr.Component], present_download: Callable[[BookSession | None, BookDownload], tuple],
+    ) -> None:
         console = gr.Textbox(
             label="Console output", placeholder="No output yet. Generation activity will appear here.",
             lines=12, max_lines=12, interactive=False, buttons=["copy"],
@@ -235,18 +256,27 @@ class ActivityPanel:
         timer = gr.Timer(0.75)
         versions = gr.State((0, 0, 0))
 
-        def refresh_activity(last_seen, request: gr.Request):
+        def refresh_activity(last_seen, session, request: gr.Request):
             with self._lock:
                 activity = self._sessions.get(request.session_hash)
             if activity is None:
-                return gr.skip(), gr.skip(), gr.skip(), gr.skip()
-            return activity.changes_since(last_seen)
+                return (gr.skip(),) * (4 + len(download_outputs))
+            console, book_progress, analysis, current = activity.changes_since(last_seen)
+            output = (gr.skip(),) * len(download_outputs)
+            if isinstance(current, tuple) and current[1] != last_seen[1]:
+                download = activity.completed_download(current[1])
+                if download is not None and session is None:
+                    # A new tab can start polling before the saved book has loaded.
+                    current = current[0], last_seen[1], current[2]
+                elif download is not None:
+                    output = present_download(session, download)
+            return console, book_progress, analysis, current, *output
 
         def discard_activity(request: gr.Request):
             self.disconnect(request.session_hash)
 
         timer.tick(
-            refresh_activity, versions, [console, progress, analysis_progress, versions],
+            refresh_activity, [versions, book], [console, progress, analysis_progress, versions, *download_outputs],
             queue=False, show_progress="hidden", api_visibility="private",
         )
         app.unload(discard_activity)

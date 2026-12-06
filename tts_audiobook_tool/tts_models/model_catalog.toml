@@ -7,7 +7,8 @@
 # Order: none, then local/sglomni/audiocpp groups sorted by model name.
 # `spec` holds model metadata; backend tables hold matching and request configuration.
 # Optional `spec.ui.voice_sample_max_duration_s` is the upper duration advised by
-# the voice-path guidance (including "up to" limits); it only warns, never rejects samples.
+# the voice-path guidance (including "up to" limits). Series Builder enforces this bound.
+# Optional `spec.ui.voice_sample_min_duration_s` raises the Series Builder reference minimum.
 # Optional `spec.ui.instructions_message` replaces the shared per-voice instructions prompt.
 # Optional `spec.ui.instructions_label` replaces "Instructions" in the per-voice menu item label.
 # Optional `spec.ui.instructions_voice_variation_note` replaces the generic "voices may vary"

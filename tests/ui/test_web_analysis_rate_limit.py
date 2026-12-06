@@ -1,3 +1,5 @@
+from threading import Event
+
 import requests
 
 from tts_audiobook_tool import web_analysis_rate_limit as limits
@@ -36,3 +38,18 @@ def test_rate_limit_retries_are_bounded_and_billing_errors_return_immediately(mo
     reply = limiter.send(lambda: response("insufficient_quota"), on_log=logs.append)
     assert reply.error.code == "insufficient_quota" and len(calls) == 5
     assert len(logs) == 3
+
+
+def test_cancelled_rate_limited_request_does_not_retry():
+    cancel = Event()
+    limiter = limits.RequestRateLimiter()
+    calls = []
+
+    def response():
+        calls.append(True)
+        cancel.set()
+        return LlmRequestResult("", "", 0, error=_SanitizedHttpError(429, retry_after=60))
+
+    result = limiter.send(response, on_log=lambda _: None, cancel_event=cancel)
+    assert result.cancelled
+    assert calls == [True]

@@ -78,20 +78,20 @@ def _uploaded_audio(path: str | None, upload_root: str | Path, suffixes: Sequenc
     return source
 
 
-def epub_to_text(path: str, output_dir: Path, *, upload_root: str | Path) -> ToolResult:
-    from tts_audiobook_tool.text_ops.epub_extractor import EpubExtractor
+def book_document_to_text(path: str, output_dir: Path, *, upload_root: str | Path) -> ToolResult:
+    from tts_audiobook_tool.web_book_documents import BOOK_DOCUMENT_SUFFIXES, BookDocumentError, read_book_document
 
-    source = _uploaded_file(path, upload_root, (".epub",))
+    source = _uploaded_file(path, upload_root, BOOK_DOCUMENT_SUFFIXES)
     try:
-        extracted = EpubExtractor.extract_import_chapters(str(source))
-        raw_text = "\n\n".join(chapter.text for chapter in extracted.chapters)
-    except Exception:
-        raise WebToolsError("Could not read the EPUB.") from None
-    if not raw_text.strip():
-        raise WebToolsError("The EPUB contains no readable text.")
+        document = read_book_document(source)
+    except BookDocumentError as exc:
+        raise WebToolsError(str(exc)) from exc
     result = output_dir / source.with_suffix(".txt").name
-    result.write_text(raw_text, encoding="utf-8")
-    return ToolResult(result, "\n".join(["Text file ready.", *extracted.significant_warnings]))
+    result.write_text(document.text, encoding="utf-8")
+    return ToolResult(result, "\n".join(["Text file ready.", *document.warnings]))
+
+
+epub_to_text = book_document_to_text
 
 
 def _report_work(
@@ -201,9 +201,10 @@ def enhance_audiobook(
     from tts_audiobook_tool.enhance.enhance_artifacts import count_misalignments
     from tts_audiobook_tool.sound.audio_convert import AudioConvertCancelled, transcode_to_aac
     from tts_audiobook_tool.text_ops.language_util import normalize_language_code
+    from tts_audiobook_tool.web_book_documents import BOOK_DOCUMENT_SUFFIXES
 
     audio = _uploaded_audio(path, upload_root)
-    text = _uploaded_file(source_text, upload_root, (".txt", ".epub"))
+    text = _uploaded_file(source_text, upload_root, BOOK_DOCUMENT_SUFFIXES)
     code = normalize_language_code(language or "") or "en"
     _check_cancelled(cancel_event)
     if on_progress is not None:
@@ -223,9 +224,10 @@ def enhance_audiobook(
     if not timed or unmatched == len(timed):
         raise WebToolsError("The source text could not be aligned with the audiobook.")
 
-    result = output_dir / (audio.stem + (".abr.m4b" if text.suffix.lower() == ".epub" else ".abr.m4a"))
+    plain_text = text.suffix.lower() == ".txt"
+    result = output_dir / (audio.stem + (".abr.m4a" if plain_text else ".abr.m4b"))
     metadata = AppMetadata(
-        timed_phrases=list(timed), title=book.title or audio.stem, version=ABR_VERSION,
+        timed_phrases=list(timed), title=audio.stem if plain_text else (book.title or audio.stem), version=ABR_VERSION,
         bookmark_indices=[], raw_text="", has_break_audio=False, project_snapshot={},
         sections=enhance_text.make_app_metadata_sections(book, len(timed)), type="conversion",
     )
@@ -256,27 +258,17 @@ def enhance_audiobook(
 
 
 def _read_enhance_book(path: Path, language: str):
-    from tts_audiobook_tool.constants_config import (
-        ENHANCE_DIALOG_SEGMENTATION, ENHANCE_MAX_WORDS_PER_SEGMENT, ENHANCE_SEGMENTATION_STRATEGY,
+    from tts_audiobook_tool.enhance.enhance_text import segmentation_settings_from_state
+    from tts_audiobook_tool.web_book_documents import (
+        BookDocumentError, read_book_document, segment_book_document,
     )
-    from tts_audiobook_tool.enhance import enhance_text
-    from tts_audiobook_tool.text_ops.epub_extractor import EpubExtractor
 
-    settings = SimpleNamespace(project=SimpleNamespace(language_code=language))
+    settings = segmentation_settings_from_state(SimpleNamespace(project=SimpleNamespace(language_code=language)))
     try:
-        if path.suffix.lower() == ".txt":
-            book = enhance_text.plain_text_to_book(path.read_text(encoding="utf-8-sig"), settings)
-        else:
-            extracted = EpubExtractor.import_epub(
-                str(path), ENHANCE_MAX_WORDS_PER_SEGMENT, ENHANCE_SEGMENTATION_STRATEGY, language,
-                dialog_segmentation=ENHANCE_DIALOG_SEGMENTATION,
-            )
-            book = enhance_text.epub_result_to_book(extracted, settings)
-    except Exception:
-        raise WebToolsError("Could not read the source text. Use an EPUB or UTF-8 text file.") from None
-    if isinstance(book, str):
-        raise WebToolsError("Could not find readable text segments in the source file.")
-    return book
+        document = read_book_document(path)
+        return segment_book_document(document, settings, audio_source_kind="pre_existing")
+    except BookDocumentError as exc:
+        raise WebToolsError(str(exc)) from exc
 
 
 def _transcribe_cached(audio: Path, language: str, cancel_event: Event | None, on_progress, on_counted_progress):

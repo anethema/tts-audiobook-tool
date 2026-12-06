@@ -181,8 +181,12 @@ def load_api_key(endpoint: str) -> str:
 def has_api_key(endpoint: str) -> bool:
     """Report saved ciphertext without unlocking or returning the key."""
     location = _key_location(endpoint)
+    if location is None:
+        return False
     try:
-        return location is not None and location[0].is_file()
+        return stat.S_ISREG(location[0].stat().st_mode)
+    except FileNotFoundError:
+        return False
     except OSError:
         raise StoredApiKeyError(_FILE_ERROR) from None
 

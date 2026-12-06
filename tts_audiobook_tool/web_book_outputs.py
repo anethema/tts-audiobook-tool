@@ -17,6 +17,7 @@ from tts_audiobook_tool.app_support import app_text
 from tts_audiobook_tool.app_types import (
     ExportType, HighShelfEq, MinSegmentSentenceSilence, NormalizationType, RoomReverbStereo, RoomTone, SectionMarkerMode,
 )
+from tts_audiobook_tool.app_types.book_serialization import load_book_from_project_text_file
 from tts_audiobook_tool.constants import (
     AAC_BITRATE_DEFAULT, AAC_BITRATES, PROJECT_CONCAT_SUBDIR, PROJECT_JSON_FILE_NAME, PROJECT_SOUND_SEGMENTS_SUBDIR, PROJECT_TEXT_FILE_NAME,
     PROJECT_TEXT_RAW_FILE_NAME,
@@ -209,6 +210,53 @@ def _resolved_export(directory: Path, path: Path) -> Path | None:
             return path
     except (OSError, RuntimeError, ValueError):
         pass
+    return None
+
+
+def automatic_export_matches_book(session: BookSession, path: Path) -> bool:
+    """Match a published automatic export with the current text and sections."""
+    try:
+        directory = _run_directory(session, path.parent.name)
+        if path != directory / "audiobook.abr.m4b" or _resolved_export(directory, path) is None:
+            return False
+        text = directory / PROJECT_TEXT_FILE_NAME
+        if not text.is_file() or text.is_symlink() or path.stat().st_size == 0:
+            return False
+        rendered = load_book_from_project_text_file(str(text))
+    except (OSError, WebBookOutputError):
+        return False
+    book = session.book
+    # Rendering assigns voice indices and delivery cues to a copy of the book.
+    return (
+        not isinstance(rendered, str)
+        and rendered.title == book.title
+        and rendered.section_ranges() == book.section_ranges()
+        and all(a.title == b.title for a, b in zip(rendered.sections, book.sections, strict=True))
+        and all(
+            a.is_dialog == b.is_dialog and a.phrases == b.phrases
+            for a, b in zip(rendered.phrase_groups, book.phrase_groups, strict=True)
+        )
+    )
+
+
+def latest_automatic_book_export(session: BookSession) -> str | None:
+    """Find the newest saved full-book M4B without opening projects or scanning takes."""
+    root = _runs_root(session)
+    if not session.book.phrase_groups or root.is_symlink() or not root.is_dir():
+        return None
+    candidates = []
+    for directory in root.iterdir():
+        if not _RUN_ID.fullmatch(directory.name) or not directory.is_dir() or directory.is_symlink():
+            continue
+        path = _resolved_export(directory, directory / "audiobook.abr.m4b")
+        if path is not None:
+            try:
+                candidates.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+    for _, path in sorted(candidates, reverse=True):
+        if automatic_export_matches_book(session, path):
+            return str(path)
     return None
 
 

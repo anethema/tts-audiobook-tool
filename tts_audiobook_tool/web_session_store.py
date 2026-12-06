@@ -22,7 +22,7 @@ from tts_audiobook_tool.speaker_assign.speaker_assign_file_util import SpeakerAs
 from tts_audiobook_tool.web_analysis_recovery import book_key
 from tts_audiobook_tool.web_backend import MAX_ANALYSIS_REQUESTS, BookSession
 from tts_audiobook_tool.web_projects import (
-    SavedProject, WebProjectError, _copy_asset, _copy_render_runs, _decode_snapshot, _find_project,
+    SavedProject, WebProjectError, _copy_asset, _copy_render_runs, _decode_snapshot, _document_source, _find_project,
     _is_directory, _is_file, _project_root, _save_snapshot,
 )
 from tts_audiobook_tool.web_render import RenderVoice
@@ -178,10 +178,11 @@ def _analysis_origin(session: BookSession, book_metadata: dict) -> dict | None:
 def save_draft(
         token: str, expected_revision: str | None, session: BookSession, *, active_project_id: str | None,
         controls: dict, narrator: RenderVoice, voices: dict[str, RenderVoice], model_id: str,
-        project_name: str = "", source_epub: str | None = None, validate_audio: bool = True, batch_size: int = 1,
+        project_name: str = "", source_epub: str | None = None, source_document: str | None = None,
+        validate_audio: bool = True, batch_size: int = 1,
         model_options: dict[str, dict[str, object]] | None = None, strictness: str = "",
         max_retries: int = PROJECT_MAX_RETRIES_DEFAULT, auto_concat: bool = True, performance_cues: bool = False,
-        character_voices: bool = False, analyze_performance_cues: bool = False, root: Path | None = None,
+        character_voices: bool = False, analyze_performance_cues: bool = True, root: Path | None = None,
 ) -> str:
     """Publish the snapshot and settings together. Reject writes based on an older revision."""
     if active_project_id is not None and (not isinstance(active_project_id, str) or not _ID.fullmatch(active_project_id)):
@@ -233,7 +234,8 @@ def save_draft(
                     (directory / (old_doc + ".json")).unlink(missing_ok=True)
 
         _save_snapshot(
-            directory, project_name or "", session, narrator, voices, model_id, source_epub, validate_audio, batch_size,
+            directory, project_name or "", session, narrator, voices, model_id, _document_source(source_document, source_epub),
+            validate_audio, batch_size,
             model_options=model_options or {}, strictness=strictness, max_retries=max_retries, auto_concat=auto_concat,
             performance_cues=performance_cues, character_voices=character_voices,
             analyze_performance_cues=analyze_performance_cues, publish_draft=publish, copy_asset=_draft_asset,

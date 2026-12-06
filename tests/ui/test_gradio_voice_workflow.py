@@ -12,11 +12,14 @@ gr = pytest.importorskip("gradio", minversion="6.17.3")
 from gradio.state_holder import SessionState
 
 from tts_audiobook_tool import (
-    gradio_app, web_analysis_recovery, web_playback_panel, web_projects, web_voice_panel, web_voices,
+    gradio_app, web_analysis_recovery, web_line_voice_panel, web_playback_panel, web_projects, web_series_cast,
+    web_voice_panel, web_voices,
 )
 from tts_audiobook_tool.app_types import Book, BookSection, RoomReverb
+from tts_audiobook_tool.app_types.book_serialization import save_book_to_project_text_file
 from tts_audiobook_tool.app_types.delivery_cue import DeliveryCue
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
+from tts_audiobook_tool.constants import PROJECT_TEXT_FILE_NAME
 from tts_audiobook_tool.generation_events import BookRenderTelemetry
 from tts_audiobook_tool.speaker_assign.attribution import AttributionsFile, RangeAttribution, UtteranceAttribution
 from tts_audiobook_tool.speaker_assign.roster import NEUTRAL_CHARACTER_VOICE_DIRECTION, Roster, RosterCharacter
@@ -64,6 +67,135 @@ class VoiceApp:
             if not result["is_generating"]:
                 return frames
             result = await self.app.process_api(fn, inputs, self.state, request=request, iterator=result["iterator"])
+
+
+def test_book_document_upload_restores_project_and_draft_with_separate_paste_mode(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    document = uploads / "Manuscript.txt"
+    document.write_text("Ada waited by the empty pier.", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(uploads))
+    token = "d" * 32
+
+    async def restore(ui):
+        event = ui.event("restore_browser_session")
+        ui.values[event.inputs[0]._id] = token
+        await ui.run(event)
+
+    async def exercise():
+        ui = VoiceApp()
+        await restore(ui)
+        load = ui.event("load_book")
+        book, project, mode, upload, pasted = load.inputs[:5]
+        assert [component for component in load.inputs if isinstance(component, gr.File)] == [upload]
+        assert ".epub" in upload.file_types and ".txt" in upload.file_types
+        assert ui.values[mode._id] == "document"
+        ui.values[upload._id] = {"path": str(document), "meta": {"_type": "gradio.FileData"}}
+        await ui.run(load)
+        session = ui.state[book._id]
+        assert session.book.text_source_kind == "plain_text"
+        assert session.book.phrase_groups[0].text.strip() == "Ada waited by the empty pier."
+        save = ui.event("save_named_project")
+        ui.values[save.inputs[0]._id] = "Saved manuscript"
+        await ui.run(save)
+        project_id = ui.state[project._id]
+        saved = web_projects.load_project(project_id)
+        try:
+            assert saved.source_epub is None
+            assert Path(saved.source_document).read_bytes() == document.read_bytes()
+        finally:
+            gradio_app.close_book_session(saved.session)
+        await ui.run(ui.event("open_project_snapshot"), project_id, None)
+        assert ui.values[mode._id] == "document"
+        assert Path(ui.values[upload._id]["path"]).read_bytes() == document.read_bytes()
+        await ui.run(ui.event("autosave_browser_session"))
+
+        reopened = VoiceApp()
+        await restore(reopened)
+        load = reopened.event("load_book")
+        book, project, mode, upload, pasted = load.inputs[:5]
+        assert reopened.state[project._id] == project_id
+        assert reopened.values[mode._id] == "document"
+        assert Path(reopened.values[upload._id]["path"]).read_bytes() == document.read_bytes()
+
+        reopened.values[mode._id] = "manual"
+        reopened.values[pasted._id] = "A separate pasted manuscript."
+        await reopened.run(load)
+        assert reopened.state[project._id] is None
+        assert reopened.values[upload._id] is None
+        assert reopened.state[load.inputs[-2]._id] is None
+        assert reopened.state[book._id].book.phrase_groups[0].text.strip() == "A separate pasted manuscript."
+
+    asyncio.run(exercise())
+
+
+def test_series_scope_filters_choices_and_applies_matching_cast_through_gradio(tmp_path, monkeypatch):
+    series_root, voice_root = tmp_path / "series", tmp_path / "voices"
+    narrator = web_voices.create_voice(RenderVoice(name="Saga narration"), root=voice_root)
+    actor = web_voices.create_voice(RenderVoice(name="Saga actor"), root=voice_root)
+    other = web_voices.create_voice(RenderVoice(name="Other narrator"), root=voice_root)
+    web_series_cast.save_series_roles(
+        "Saga",
+        [
+            web_series_cast.SeriesRoleAssignment("Narrator", narrator.voice_id, narrator=True),
+            web_series_cast.SeriesRoleAssignment("Alex", actor.voice_id, ("Captain Alex",)),
+        ],
+        root=series_root, voice_root=voice_root,
+    )
+    monkeypatch.setattr(gradio_app, "list_series", partial(web_series_cast.list_series, root=series_root))
+    monkeypatch.setattr(
+        gradio_app, "apply_series_cast", partial(web_series_cast.apply_series_cast, root=series_root, voice_root=voice_root),
+    )
+    scoped_labels = partial(web_series_cast.scoped_voice_labels, root=series_root)
+    monkeypatch.setattr(web_voice_panel, "scoped_voice_labels", scoped_labels)
+    monkeypatch.setattr(web_line_voice_panel, "scoped_voice_labels", scoped_labels)
+    monkeypatch.setattr(web_voice_panel, "list_voices", partial(web_voices.list_voices, root=voice_root))
+    monkeypatch.setattr(web_line_voice_panel, "list_voices", partial(web_voices.list_voices, root=voice_root))
+    monkeypatch.setattr(web_voice_panel, "load_voice", partial(web_voices.load_voice, root=voice_root))
+    ui = VoiceApp()
+
+    async def exercise():
+        await ui.run(ui.event("refresh_series_choices"))
+        refresh = ui.event("refresh_library")
+        series = refresh.inputs[2]._id
+        (library,) = await ui.run(refresh)
+        assert {value for _, value in library[0]["choices"]} == {other.voice_id}
+        ui.values[series] = web_series_cast.ALL_VOICE_SCOPE
+        (unfiltered,) = await ui.run(refresh)
+        assert dict(unfiltered[0]["choices"]) == {
+            voice.name: voice.voice_id for voice in (actor, narrator, other)
+        }
+        select = ui.event("select_voice")
+        narrator_selector = select.inputs[0]._id
+        ui.values[narrator_selector] = other.voice_id
+        await ui.run(select)
+        ui.values[series] = dict(web_series_cast.voice_scope_choices(["Saga"]))["Saga"]
+        (scoped,) = await ui.run(refresh)
+        assert scoped[0]["value"] == other.voice_id
+        expected = {
+            "Narrator — Saga narration": narrator.voice_id,
+            "Alex [Captain Alex] — Saga actor": actor.voice_id,
+        }
+        assert dict(scoped[-2]["choices"]) == expected
+        (line_scoped,) = await ui.run(ui.event("refresh_voices"))
+        assert dict(line_scoped[0]["choices"]) == expected
+
+        apply = ui.event("apply_saved_series_cast")
+        ui.state[apply.inputs[1]._id] = BookSession(
+            Book([]), str(tmp_path), roster=Roster((RosterCharacter("ALEX", "Captain Alex"),)),
+        )
+        (applied,) = await ui.run(apply)
+        assert "Kept existing assignments for Narrator." in applied[1]["value"]
+        assert ui.state[apply.outputs[0]._id]["ALEX"].name == actor.name
+        assert ui.values[narrator_selector] == other.voice_id
+
+        ui.values[narrator_selector] = None
+        await ui.run(select)
+        await ui.run(apply)
+        assert ui.values[narrator_selector] == narrator.voice_id
+
+    asyncio.run(exercise())
 
 
 def _uploaded_audio(directory):
@@ -153,7 +285,7 @@ def test_completed_audiobook_exposes_download_until_another_book_is_imported(tmp
         generate = ui.event("generate_audiobook")
         import_book = ui.event("load_book")
         ui.values[import_book.inputs[2]._id] = "manual"
-        input_text = import_book.inputs[5]._id
+        input_text = import_book.inputs[4]._id
         ui.values[input_text] = "First audiobook."
         await ui.run(import_book)
 
@@ -169,6 +301,54 @@ def test_completed_audiobook_exposes_download_until_another_book_is_imported(tmp
         (imported,) = await ui.run(import_book)
         cleared = imported[import_book.outputs.index(button)]
         assert cleared["visible"] is False and cleared["value"] is None
+
+    asyncio.run(exercise())
+
+
+def test_activity_recovers_audiobook_download_when_the_final_response_is_missed(tmp_path, monkeypatch):
+    export = tmp_path / "audiobook.abr.m4b"
+    export.write_bytes(b"M4B export fixture")
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(gradio_app, "installed_model_choices", lambda: [("Breeze TTS 2", "venv-breeze")])
+    monkeypatch.setattr(gradio_app, "render_model_book", lambda *_args, **_kwargs: str(export))
+    ui = VoiceApp()
+    generate = ui.event("generate_audiobook")
+    refresh = ui.event("refresh_activity")
+    status, button, stop = generate.outputs
+    request = gr.Request(session_hash="test-voice-workflow")
+    book = Book([BookSection([PhraseGroup([Phrase("One line.", Reason.SENTENCE)])])])
+    book_id = generate.inputs[0]._id
+    session = BookSession(book, str(tmp_path))
+    ui.state[book_id] = session
+
+    async def exercise():
+        values = [ui.values[component._id] for component in generate.inputs]
+        running = await ui.app.process_api(generate, values, ui.state, request=request)
+        assert running["data"][-1]["interactive"] is True
+        # Complete the render without applying its last queue response to the browser.
+        await ui.app.process_api(generate, [], ui.state, request=request, iterator=running["iterator"])
+        assert ui.values[button._id] is None
+        original_hash = gr.processing_utils.hash_file
+
+        def avoid_rehash(path, *args, **kwargs):
+            assert Path(path).name != export.name, "Activity refresh hashed the audiobook again"
+            return original_hash(path, *args, **kwargs)
+
+        monkeypatch.setattr(gr.processing_utils, "hash_file", avoid_rehash)
+        ui.state[book_id] = None
+        (loading,) = await ui.run(refresh)
+        assert loading[refresh.outputs.index(button)] == gr.skip()
+        ui.state[book_id] = session
+        (activity,) = await ui.run(refresh)
+        assert "Audiobook ready." in activity[1]["value"]
+        assert activity[refresh.outputs.index(status)]["value"] == "Audiobook ready."
+        assert activity[refresh.outputs.index(stop)]["interactive"] is False
+        download = activity[refresh.outputs.index(button)]
+        assert download["visible"]
+        assert download["value"]["orig_name"] == export.name
+        assert Path(download["value"]["path"]).read_bytes() == export.read_bytes()
+        (unchanged,) = await ui.run(refresh)
+        assert unchanged[refresh.outputs.index(button)] == gr.skip()
 
     asyncio.run(exercise())
 
@@ -217,7 +397,7 @@ def test_live_console_and_overall_audio_speed_update_before_render_finishes(tmp_
             assert '<progress aria-label="Overall audiobook progress" max="4" value="2">' in midway[1]["value"]
 
             viewer = gr.Request(session_hash="another-session")
-            other = await ui.app.process_api(refresh, [None], SessionState(ui.app), request=viewer)
+            other = await ui.app.process_api(refresh, [None, None], SessionState(ui.app), request=viewer)
             assert all("value" not in item for item in other["data"][:2])
         finally:
             finish.set()
@@ -301,7 +481,7 @@ def test_local_qwen_activity_is_visible_during_analysis_and_hidden_afterward(tmp
             assert 'max="3" value="1"' in panel["value"]
 
             viewer = gr.Request(session_hash="another-session")
-            other = await ui.app.process_api(refresh, [None], SessionState(ui.app), request=viewer)
+            other = await ui.app.process_api(refresh, [None, None], SessionState(ui.app), request=viewer)
             assert "value" not in other["data"][2]
         finally:
             finish.set()
@@ -470,8 +650,8 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
     mina_legacy_direction = "Low, gravelly voice with a stern, theatrical cadence."
     roster = Roster((
         RosterCharacter("AYA", "Aya", is_narrator=True, voice_direction=NEUTRAL_CHARACTER_VOICE_DIRECTION),
-        RosterCharacter("RUE", "Rue", voice_direction=rue_direction),
-        RosterCharacter("MINA", "Mina", voice_direction=mina_legacy_direction),
+        RosterCharacter("RUE", "Rue", aliases=("Ruby", "Lady Rue"), voice_direction=rue_direction),
+        RosterCharacter("MINA", "Mina", gender="female", voice_direction=mina_legacy_direction),
     ))
     unidentified_female = "OTHER:unidentified female"
     unidentified_male = "OTHER:unidentified male"
@@ -531,7 +711,8 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
     async def exercise():
         await ui.run(ui.event("refresh_library"))
         select = ui.event("select_voice")
-        await ui.run(select, saved_actor.voice_id, None)
+        ui.values[select.inputs[0]._id] = saved_actor.voice_id
+        await ui.run(select)
         compare = ui.event("compare_samples")
         await ui.run(compare, ["venv-breeze"], "A preview.", "en", *[ui.values[c._id] for c in compare.inputs[3:]])
         assert rendered == [replace(actor, reference_path=rendered[0].reference_path)]
@@ -543,7 +724,8 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
         assert loaded[4]["choices"] == [["Narrator", "NARRATOR"]]
         analyze = ui.event("analyze_book")
         character_control = analyze.inputs[-2]
-        assert ui.values[character_control._id] is True
+        assert ui.values[character_control._id] is False
+        ui.values[character_control._id] = True
         ui.values[analyze.inputs[1]._id] = "fixture-key"
         analysis_control = analyze.inputs[-1]
         assert ui.values[analysis_control._id] is True
@@ -556,10 +738,12 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
         finally:
             finish_analysis.set()
             _, analyzed = await job
-        assert analyzed[1]["value"]["data"] == [["Aya", ""], ["Rue", rue_direction], ["Mina", ""]]
+        assert analyze.outputs[1].wrap
+        assert analyze.outputs[2].filterable
+        assert analyzed[1]["value"]["data"] == [["Aya", ""], ["Rue [Ruby, Lady Rue]", rue_direction], ["Mina", ""]]
         assert analyzed[2]["choices"] == [
-            ["Narrator", "AYA"], ["Rue", "RUE"], ["Mina", "MINA"],
-            ["Unidentified female", unidentified_female], ["Unidentified male", unidentified_male],
+            ["Narrator", "AYA"], ["Rue [Ruby, Lady Rue]", "RUE"], ["Mina", "MINA"],
+            ["Default female voice", unidentified_female], ["Default male voice", unidentified_male],
         ]
         assert analyzed[3]["value"] == "Book analysis complete."
         (log,) = await ui.run(ui.event("refresh_activity"))
@@ -573,6 +757,7 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
         ui.values[review.outputs[1]._id] = sections[1]["choices"][0][1]
         (tagged_lines,) = await ui.run(ui.event("display_review_section"))
         assert [row[2] for row in tagged_lines[0]["value"]["data"]] == ["Rue", "Mina", "Unidentified female"]
+        assert ["Rue [Ruby, Lady Rue]", "RUE"] in tagged_lines[2]["choices"]
         reviewed_cue = tagged_lines[0]["value"]["data"][0][4]
         assert "Hushed" in reviewed_cue and "gasps" in reviewed_cue
         assert [row[5] for row in tagged_lines[0]["value"]["data"]] == [rue_direction, "", ""]
@@ -590,7 +775,7 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
             ui.values[cast_role] = role
             await ui.run(show_cast)
 
-        await pick_role("RUE")
+        await pick_role(analyzed[2]["choices"][1][1])
         assert "narrator voice with subtle character direction" in ui.values[cast_status._id]
         ui.values[voice_picker._id] = saved_actor.voice_id
         assert ui.state[cast_state] == {}
@@ -599,16 +784,19 @@ def test_library_selection_reaches_samples_cast_and_saved_project(tmp_path, monk
         assert ui.values[cast_status._id] == "Saved Rue voice for Rue."
 
         await pick_role("MINA")
-        assert ui.values[cast_status._id] == "Mina uses the narrator voice by default."
+        assert "narrator voice with subtle character direction" in ui.values[cast_status._id]
         assert "MINA" not in ui.state[cast_state]
         await pick_role(unidentified_male)
-        assert ui.values[cast_status._id] == "Unidentified male uses the narrator voice by default."
+        assert "Default male voice is unassigned" in ui.values[cast_status._id]
         await pick_role(unidentified_female)
-        assert ui.values[cast_status._id] == "Unidentified female uses the narrator voice by default."
+        assert "Default female voice is unassigned" in ui.values[cast_status._id]
         ui.values[voice_picker._id] = saved_actor.voice_id
         await ui.run(save_assignment)
-        assert ui.values[cast_status._id] == "Saved Rue voice for Unidentified female."
+        assert ui.values[cast_status._id] == "Saved Rue voice for Default female voice."
         assert ui.state[cast_state][unidentified_female].name == actor.name
+        await pick_role("MINA")
+        assert ui.values[cast_status._id] == "Mina uses the default female voice."
+        assert "MINA" not in ui.state[cast_state]
         await pick_role("RUE")
         assert ui.values[cast_status._id] == "Rue uses Rue voice."
         assert ui.values[voice_picker._id] == saved_actor.voice_id
@@ -746,7 +934,7 @@ def test_saved_analysis_status_returns_on_reopen_and_clears_on_import(tmp_path, 
         reopen = ui.event("open_project_snapshot")
         analysis_status = analyze.outputs[-1]
         ui.values[load.inputs[2]._id] = "manual"
-        ui.values[load.inputs[5]._id] = "“Hello.”"
+        ui.values[load.inputs[4]._id] = "“Hello.”"
         (imported,) = await ui.run(load)
         assert imported[load.outputs.index(analysis_status)]["value"] == recovery_notice
         ui.values[analyze.inputs[1]._id] = "fixture-key"
@@ -760,7 +948,7 @@ def test_saved_analysis_status_returns_on_reopen_and_clears_on_import(tmp_path, 
         assert reopened_status["value"] == f"{notice} [redacted] {recovery_notice}"
 
         monkeypatch.setattr(web_analysis_recovery, "available_notice", lambda _directory: "")
-        ui.values[load.inputs[5]._id] = "A different book."
+        ui.values[load.inputs[4]._id] = "A different book."
         (imported,) = await ui.run(load)
         cleared_status = imported[load.outputs.index(analysis_status)]
         assert cleared_status["visible"] is False
@@ -781,7 +969,8 @@ def test_character_merge_confirms_current_pair_and_survives_reopening(tmp_path, 
         PhraseGroup([Phrase("“Welcome.”", Reason.SECTION_BREAK)], is_dialog=True),
     ])])
     roster = Roster((
-        RosterCharacter("SYKORA", "Sykora"), RosterCharacter("SYKORRA", "Sykorra"),
+        RosterCharacter("SYKORA", "Sykora", aliases=("Batty", "B-31", "Subject B-31", "Princess Sykora", "Kora")),
+        RosterCharacter("SYKORRA", "Sykorra"),
         RosterCharacter("SECOND_SYKORA", "Sykora"), RosterCharacter("AYA", "Aya", is_narrator=True),
     ))
     attributed = RangeAttribution(0, 2, UtteranceUtil.range_text_hash(book, 0, 2), (
@@ -803,7 +992,9 @@ def test_character_merge_confirms_current_pair_and_survives_reopening(tmp_path, 
         refresh = ui.event("refresh_character_merge")
         (controls,) = await ui.run(refresh)
         assert "possible duplicate" in controls[0]["label"] and controls[0]["visible"]
-        assert ["Sykora (SYKORA) / Sykorra", "SYKORA/SYKORRA"] in controls[1]["choices"]
+        sykora = "Sykora [Batty, B-31, Subject B-31, Princess Sykora, Kora] (SYKORA)"
+        assert [f"{sykora} / Sykorra", "SYKORA/SYKORRA"] in controls[1]["choices"]
+        assert [sykora, "SYKORA"] in controls[2]["choices"]
         assert ["Sykora (SECOND_SYKORA)", "SECOND_SYKORA"] in controls[2]["choices"]
         assert all(role != "AYA" for _label, role in controls[3]["choices"])
 
@@ -952,11 +1143,11 @@ def test_first_text_import_keeps_the_abr_project_selected(tmp_path, monkeypatch)
         load = ui.event("load_book")
         prior_id = ui.state[load.inputs[1]._id]
         delivery_controls = load.outputs[-3:]
-        assert [ui.values[control._id] for control in delivery_controls] == [True, True, True]
+        assert [ui.values[control._id] for control in delivery_controls] == [True, False, True]
         ui.values[delivery_controls[0]._id] = False
         values = [ui.values[component._id] for component in load.inputs]
         values[2] = "manual"
-        values[5] = "Rue opened the door."
+        values[4] = "Rue opened the door."
         await ui.run(load, *values)
         assert ui.state[load.inputs[1]._id] == prior_id
         assert ui.state[load.inputs[0]._id].language_code == "fr"
@@ -968,7 +1159,7 @@ def test_first_text_import_keeps_the_abr_project_selected(tmp_path, monkeypatch)
             assert (project.batch_size, project.strictness, project.max_retries, project.auto_concat) == (3, "high", 4, False)
             assert project.narrator.name == "Narrator"
             assert (project.performance_cues, project.character_voices, project.analyze_performance_cues) == (
-                False, True, True,
+                False, False, True,
             )
         finally:
             gradio_app.close_book_session(project.session)
@@ -976,14 +1167,14 @@ def test_first_text_import_keeps_the_abr_project_selected(tmp_path, monkeypatch)
         ui.values[delivery_controls[0]._id] = True
         ui.values[delivery_controls[2]._id] = False
         await ui.run(ui.event("open_project_snapshot"), prior_id, None)
-        assert [ui.values[control._id] for control in delivery_controls] == [False, True, True]
+        assert [ui.values[control._id] for control in delivery_controls] == [False, False, True]
 
         values = [ui.values[component._id] for component in load.inputs]
         values[2] = "manual"
-        values[5] = "Mina opened the next door."
+        values[4] = "Mina opened the next door."
         await ui.run(load, *values)
         assert ui.state[load.inputs[1]._id] is None
-        assert [ui.values[control._id] for control in delivery_controls] == [True, True, True]
+        assert [ui.values[control._id] for control in delivery_controls] == [True, False, True]
 
     asyncio.run(exercise())
 
@@ -1029,14 +1220,14 @@ def test_browser_draft_restores_book_and_settings_without_starting_analysis(tmp_
     async def connect(ui, token):
         restore = ui.event("restore_browser_session")
         ui.values[restore.inputs[0]._id] = token
-        await ui.run(restore)
+        return (await ui.run(restore))[0]
 
     async def exercise():
         ui = VoiceApp()
         await connect(ui, token)
         load = ui.event("load_book")
         ui.values[load.inputs[2]._id] = "manual"
-        ui.values[load.inputs[5]._id] = "Ada nodded. “Yes.”"
+        ui.values[load.inputs[4]._id] = "Ada nodded. “Yes.”"
         await ui.run(load)
         analyze = ui.event("analyze_book")
         model = next(c for c in analyze.inputs if getattr(c, "label", None) == "LLM model")
@@ -1048,10 +1239,25 @@ def test_browser_draft_restores_book_and_settings_without_starting_analysis(tmp_
         await ui.run(ui.event("autosave_browser_session"))
         original = ui.state[load.inputs[0]._id]
         assert original.book.phrase_groups
+        # Existing exports have no browser result state after an app restart.
+        run = Path(original.project_dir) / "renders" / ("1" * 64)
+        run.mkdir(parents=True)
+        assert save_book_to_project_text_file(str(run / PROJECT_TEXT_FILE_NAME), original.book) == ""
+        export = run / "audiobook.abr.m4b"
+        export.write_bytes(b"Existing M4B for the saved book")
+        newer = run.with_name("2" * 64)
+        newer.mkdir()
+        edited = replace(original.book, title="Another revision")
+        assert save_book_to_project_text_file(str(newer / PROJECT_TEXT_FILE_NAME), edited) == ""
+        (newer / export.name).write_bytes(b"Export for the other book")
         gradio_app.close_book_session(original)
 
         reopened = VoiceApp()
-        await connect(reopened, token)
+        updates = await connect(reopened, token)
+        download_button = reopened.event("generate_audiobook").outputs[1]
+        download = updates[reopened.event("restore_browser_session").outputs.index(download_button)]
+        assert download["visible"]
+        assert Path(download["value"]["path"]).read_bytes() == export.read_bytes()
         load = reopened.event("load_book")
         restored = reopened.state[load.inputs[0]._id]
         assert [g.text for g in restored.book.phrase_groups] == [g.text for g in original.book.phrase_groups]

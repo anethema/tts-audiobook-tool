@@ -704,6 +704,19 @@ class EpubExtractor:
             extractor: EpubChapterTextExtractor | None = None
     ) -> EpubImportResult:
         extraction = EpubExtractor.extract_import_chapters(epub_path, extractor)
+        return EpubExtractor.segment_chapters(
+            extraction, max_words, segmentation_strategy, language_code, dialog_segmentation,
+        )
+
+    @staticmethod
+    def segment_chapters(
+            extraction: EpubChapterExtraction,
+            max_words: int,
+            segmentation_strategy: SegmentationStrategy,
+            language_code: str,
+            dialog_segmentation: bool = False,
+    ) -> EpubImportResult:
+        """Apply the shared chapter and display formatting policy to extracted text."""
         warnings = extraction.warnings
         significant_warnings = extraction.significant_warnings
 

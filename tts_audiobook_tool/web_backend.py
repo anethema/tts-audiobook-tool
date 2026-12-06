@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+from threading import Event
 from time import monotonic
 from urllib.parse import urlsplit
 from typing import TYPE_CHECKING
@@ -41,8 +42,8 @@ from tts_audiobook_tool.speaker_assign.combined_analysis import (
     InvalidChunkReplyError, build_prompt, parse_chunk_reply, parse_delivery_reply,
 )
 from tts_audiobook_tool.speaker_assign.attribution_runner import AttributionRunner, AttributionRunListener
-from tts_audiobook_tool.speaker_assign.llm_request_util import LlmRequestResult, SPEAKER_ASSIGN_LLM_TIMEOUT
-from tts_audiobook_tool.speaker_assign.roster import Roster, is_current_character_voice_direction
+from tts_audiobook_tool.speaker_assign.llm_request_util import LlmRequestResult, LlmRequestUtil, SPEAKER_ASSIGN_LLM_TIMEOUT
+from tts_audiobook_tool.speaker_assign.roster import Roster, RosterCharacter, is_current_character_voice_direction
 from tts_audiobook_tool.speaker_assign.roster_util import ROSTER_SYSTEM_PROMPT, RosterUtil
 from tts_audiobook_tool.speaker_assign.speaker_assign_file_util import SpeakerAssignFileUtil
 from tts_audiobook_tool.speaker_assign.speaker_assign_types import NOT_SPEECH, Utterance
@@ -57,9 +58,16 @@ if TYPE_CHECKING:
 DEFAULT_OPENAI_MODEL = "gpt-6.1-terra"
 DEFAULT_REASONING_EFFORT = "low"
 DEFAULT_LLM_ENDPOINT = "https://api.openai.com/v1/chat/completions"
-UNIDENTIFIED_CAST_ROLES: dict[str, str] = {
-    "OTHER:unidentified female": "Unidentified female",
-    "OTHER:unidentified male": "Unidentified male",
+# Use the original casting keys so saved assignments also serve as gender defaults.
+_GENDER_CAST_KEYS = {
+    "female": "OTHER:unidentified female",
+    "male": "OTHER:unidentified male",
+}
+UNIDENTIFIED_SPEAKER_LABELS = {
+    role: f"Unidentified {gender}" for gender, role in _GENDER_CAST_KEYS.items()
+}
+GENDER_DEFAULT_CAST_ROLES = {
+    role: f"Default {gender} voice" for gender, role in _GENDER_CAST_KEYS.items()
 }
 _WEB_ATTRIBUTION_SYSTEM_PROMPT = ATTRIBUTION_SYSTEM_PROMPT + """
 
@@ -79,6 +87,15 @@ _WORKSPACE = tempfile.TemporaryDirectory(prefix="tts-audiobook-web-", ignore_cle
 
 class WebBackendError(ValueError):
     """An error whose message can be shown in the browser."""
+
+
+class WebAnalysisCancelled(WebBackendError):
+    """Dialogue analysis stopped before processing the outstanding response."""
+
+
+def _check_analysis_cancelled(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise WebAnalysisCancelled("Dialogue analysis stopped.")
 
 
 @dataclass(frozen=True, eq=False)
@@ -127,9 +144,15 @@ def canonical_cast_role(speaker: str) -> str:
     if separator and prefix.strip().casefold() == "other":
         normalized = " ".join(name.casefold().replace("_", " ").split())
         role = f"OTHER:{normalized}"
-        if role in UNIDENTIFIED_CAST_ROLES:
+        if role in GENDER_DEFAULT_CAST_ROLES:
             return role
     return speaker
+
+
+def character_gender_cast_role(character: RosterCharacter) -> str | None:
+    if character.is_narrator or character.id == "NARRATOR":
+        return None
+    return _GENDER_CAST_KEYS.get(character.gender.strip().casefold())
 
 
 def import_epub(upload_path: str, *, language_code: str = "en") -> BookSession:
@@ -324,8 +347,10 @@ def analyze_book_dialogue(
         on_log: Callable[[str], None] | None = None,
         on_progress: Callable[[int, int, str], None] | None = None,
         on_work_progress: Callable[[int, int], None] | None = None,
+        cancel_event: Event | None = None,
 ) -> BookSession:
     """Report overall chunk progress and the requested work completed during this run."""
+    _check_analysis_cancelled(cancel_event)
     if type(request_concurrency) is not int or not 1 <= request_concurrency <= MAX_ANALYSIS_REQUESTS:
         raise WebBackendError(f"Choose between 1 and {MAX_ANALYSIS_REQUESTS} concurrent analysis requests.")
     log = on_log if on_log is not None else lambda _message: None
@@ -346,6 +371,7 @@ def analyze_book_dialogue(
 
     try:
         with durable as backup:
+            _check_analysis_cancelled(cancel_event)
             if backup is not None and backup.exists():
                 roster, attributions, stored_origin = _read_analysis_checkpoint(session, backup)
                 if stored_origin != origin:
@@ -354,6 +380,7 @@ def analyze_book_dialogue(
                 log(f"Restored dialogue checkpoint with {len(attributions.ranges):,} saved chunk ranges.\n")
 
             def save(roster: Roster, attributions: AttributionsFile) -> None:
+                _check_analysis_cancelled(cancel_event)
                 if backup is None:
                     _save_analysis_checkpoint(checkpoint, roster, attributions)
                 else:
@@ -363,6 +390,7 @@ def analyze_book_dialogue(
             return _analyze_chunks(
                 session, roster, attributions, save, api_key, model, effort, endpoint, settings_json,
                 local_tagger, performance_cues, character_voices, log, on_progress, on_work_progress, request_concurrency,
+                cancel_event,
             )
     except recovery.AnalysisRecoveryError as error:
         raise WebBackendError(str(error)) from None
@@ -372,6 +400,7 @@ def _request_chunk_analysis(
         request: ChunkAnalysisRequest, prompt: str, roster: Roster, character_voices: bool,
         send: Callable[[str, str], LlmRequestResult], log: Callable[[str], None],
         report_retry: Callable[[str], None] | None,
+        cancel_event: Event | None = None,
 ) -> tuple[Roster, ParsedReply, LlmRequestResult]:
     if request.delivery_only:
         system_prompt = DELIVERY_ONLY_SYSTEM_PROMPT
@@ -383,7 +412,11 @@ def _request_chunk_analysis(
         reminder = "Include exactly the quote IDs needing speaker labels in speakers and use valid speaker IDs."
     attempt_prompt = system_prompt
     for attempt in range(_ANALYSIS_REPLY_RETRIES + 1):
+        _check_analysis_cancelled(cancel_event)
         reply = send(attempt_prompt, prompt)
+        _check_analysis_cancelled(cancel_event)
+        if reply.cancelled:
+            raise WebAnalysisCancelled("Dialogue analysis stopped.")
         if reply.error is not None:
             raise WebBackendError(_request_error_message(reply.error))
         if reply.hit_output_limit:
@@ -397,6 +430,7 @@ def _request_chunk_analysis(
             )
             return updated, parsed, reply
         except (ValueError, RecursionError) as error:
+            _check_analysis_cancelled(cancel_event)
             if isinstance(error, InvalidChunkReplyError):
                 reason = str(error)
             elif isinstance(error, json.JSONDecodeError):
@@ -418,6 +452,7 @@ def _analyze_chunks(
         character_voices: bool, log: Callable[[str], None],
         on_progress: Callable[[int, int, str], None] | None,
         on_work_progress: Callable[[int, int], None] | None, request_concurrency: int,
+        cancel_event: Event | None = None,
 ) -> BookSession:
     book = session.book
     plan = AssignPlan.make(book, attributions)
@@ -470,6 +505,7 @@ def _analyze_chunks(
     total_work = sum(work_by_chunk.values())
 
     def progress(detail: str) -> None:
+        _check_analysis_cancelled(cancel_event)
         if on_work_progress is not None:
             on_work_progress(completed_work, total_work)
         if on_progress is not None:
@@ -505,12 +541,19 @@ def _analyze_chunks(
     prefs = None
 
     def send(system_prompt: str, prompt: str) -> LlmRequestResult:
+        _check_analysis_cancelled(cancel_event)
         if local_tagger is not None:
             return local_tagger.send(system_prompt, prompt)
 
         def submit() -> LlmRequestResult:
-            return _send(_make_session(prefs, api_key, system_prompt), prompt)
-        return limiter.send(submit, on_log=log) if limiter is not None else submit()
+            _check_analysis_cancelled(cancel_event)
+            llm = _make_session(prefs, api_key, system_prompt)
+            if cancel_event is None:
+                return _send(llm, prompt)
+            return LlmRequestUtil.send_cancellable(
+                llm, prompt, lambda: int(cancel_event.is_set()), defer_until_streaming=False,
+            )
+        return limiter.send(submit, on_log=log, cancel_event=cancel_event) if limiter is not None else submit()
 
     def prepare(request: ChunkAnalysisRequest):
         nonlocal api_key, prefs
@@ -543,14 +586,17 @@ def _analyze_chunks(
         progress(f"{request.location} · requesting {description}")
         log(f"{request.label} requesting {description} ({request.line_range}).\n")
         return partial(_request_chunk_analysis, request, prompt, roster, character_voices, send, log,
-                       None if split else progress)
+                       None if split else progress, cancel_event)
 
     issue = ""
+    cancelled = False
     skipped_chunks: list[PlannedChunk] = []
     missing_voice_chunks = set()
 
     def collect(request: ChunkAnalysisRequest, result) -> None:
-        nonlocal roster, attributions, complete, completed_work, issue
+        nonlocal roster, attributions, complete, completed_work, issue, cancelled
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            return
         chunk = request.chunk
         utterances = utterances_by_chunk[chunk.number]
         try:
@@ -568,6 +614,9 @@ def _analyze_chunks(
                 )
             if next_roster != roster or next_attributions != attributions:
                 save(next_roster, next_attributions)
+        except WebAnalysisCancelled:
+            cancelled = True
+            return
         except InvalidChunkReplyError as error:
             skipped_chunks.append(chunk)
             attempts = _ANALYSIS_REPLY_RETRIES + 1
@@ -575,6 +624,9 @@ def _analyze_chunks(
             log(f"{request.label} skipped ({request.line_range}) after {attempts} invalid replies. {error}\n")
             return
         except (LocalTaggerError, WebBackendError) as error:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                return
             issue = issue or str(error)
             progress(f"{request.location} · stopped")
             log(f"{request.label} stopped. {error} Run Analyze book to retry this chunk.\n")
@@ -636,7 +688,13 @@ def _analyze_chunks(
             log(f"{request.label} did not receive {_count_label(missing_voices, 'usable character voice direction')}.\n")
 
     started = monotonic()
-    run_analysis_requests(ordered, ready_cues, slots, prepare, collect, lambda: bool(issue))
+    run_analysis_requests(
+        ordered, ready_cues, slots, prepare, collect,
+        lambda: cancelled or bool(issue) or (cancel_event is not None and cancel_event.is_set()),
+    )
+    _check_analysis_cancelled(cancel_event)
+    if cancelled:
+        raise WebAnalysisCancelled("Dialogue analysis stopped.")
     if limiter is not None:
         elapsed = monotonic() - started
         newly_complete = complete - (total - pending_chunks)

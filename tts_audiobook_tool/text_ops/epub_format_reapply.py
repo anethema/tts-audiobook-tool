@@ -78,12 +78,17 @@ def reapply_epub_formatting(
     if not extraction.chapters:
         details = "; ".join(extraction.significant_warnings)
         return "No readable EPUB sections found" + (f": {details}" if details else "")
+    return reapply_chapter_formatting(book, extraction.chapters, extraction.significant_warnings)
 
+
+def reapply_chapter_formatting(
+        book: Book, chapters: list[EpubTextChapter], warnings: list[str],
+) -> EpubFormatReapplyResult:
     result = EpubFormatReapplyResult(
         num_sections=len(book.sections),
-        significant_warnings=list(extraction.significant_warnings),
+        significant_warnings=list(warnings),
     )
-    for section, chapter in pair_sections(book.sections, extraction.chapters):
+    for section, chapter in pair_sections(book.sections, chapters):
         if chapter is None:
             result.unpaired_section_titles.append(section.title)
             continue

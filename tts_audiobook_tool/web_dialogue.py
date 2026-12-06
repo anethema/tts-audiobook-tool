@@ -15,12 +15,13 @@ from tts_audiobook_tool.speaker_assign.speaker_assign_file_util import SpeakerAs
 from tts_audiobook_tool.speaker_assign.speaker_assign_types import NOT_SPEECH, OTHER, UNKNOWN
 from tts_audiobook_tool.speaker_assign.utterance_util import UtteranceUtil
 from tts_audiobook_tool.web_backend import (
-    BookSession, UNIDENTIFIED_CAST_ROLES, WebBackendError, _save_analysis_checkpoint, canonical_cast_role,
+    BookSession, UNIDENTIFIED_SPEAKER_LABELS, WebBackendError, _save_analysis_checkpoint, canonical_cast_role,
 )
+from tts_audiobook_tool.web_character_labels import character_alias_label
 
 
 _RESERVED_NAMES = {
-    **UNIDENTIFIED_CAST_ROLES,
+    **UNIDENTIFIED_SPEAKER_LABELS,
     OTHER: "Other speaker",
     UNKNOWN: "Unknown speaker",
     NOT_SPEECH: "Not spoken dialogue",
@@ -69,7 +70,10 @@ def dialogue_sections(session: BookSession | None) -> list[tuple[str, int]]:
 
 def speaker_choices(session: BookSession) -> list[tuple[str, str]]:
     characters = session.roster.characters if session.roster else ()
-    return [(character.name, character.id) for character in characters] + [
+    return [
+        (character_alias_label(character.name or character.id, character.aliases), character.id)
+        for character in characters
+    ] + [
         (name, speaker) for speaker, name in _RESERVED_NAMES.items()
     ]
 
@@ -83,8 +87,8 @@ def display_voice_direction(direction: str) -> str:
 def dialogue_rows(session: BookSession, section: int) -> list[DialogueRow]:
     """Return complete quotation text and current speakers for one section."""
     start, end = _section_range(session, section)
-    names = {speaker: name for name, speaker in speaker_choices(session)}
     characters = session.roster.characters if session.roster else ()
+    names = {**{character.id: character.name for character in characters}, **_RESERVED_NAMES}
     directions = {character.id: display_voice_direction(character.voice_direction) for character in characters}
     assignments = session.attributions.by_first_line(session.book)
     return [

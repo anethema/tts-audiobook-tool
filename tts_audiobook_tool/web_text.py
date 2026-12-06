@@ -21,7 +21,6 @@ from tts_audiobook_tool.speaker_assign.speaker_assign_file_util import SpeakerAs
 from tts_audiobook_tool.speaker_assign.utterance_util import UtteranceUtil
 from tts_audiobook_tool.text_ops import text_format
 from tts_audiobook_tool.text_ops.epub_extractor import EpubExtractor
-from tts_audiobook_tool.text_ops.epub_format_reapply import reapply_epub_formatting
 from tts_audiobook_tool.text_ops.format_attach import attach_formatting_to_groups
 from tts_audiobook_tool.text_ops.heading_end_detector import _text_end_reason, recompute_heading_ends
 from tts_audiobook_tool.text_ops.phrase_grouper import PhraseGrouper
@@ -31,16 +30,13 @@ from tts_audiobook_tool.web_backend import BookSession, WebBackendError, new_boo
 
 
 def reapply_browser_formatting(session: BookSession, source: str | None) -> tuple[BookSession, str]:
-    path = Path(source or "")
-    if path.suffix.lower() != ".epub" or not path.is_file():
-        raise WebBackendError("Choose the source EPUB to reapply formatting.")
+    from tts_audiobook_tool.web_book_documents import BookDocumentError, reapply_book_document_formatting
+
     book = deepcopy(session.book)
     try:
-        result = reapply_epub_formatting(book, str(path))
-    except Exception as error:
-        raise WebBackendError("Could not read the EPUB formatting.") from error
-    if isinstance(result, str):
-        raise WebBackendError(result)
+        result = reapply_book_document_formatting(book, source)
+    except BookDocumentError as error:
+        raise WebBackendError(str(error)) from error
     message = (
         f"Applied formatting to {result.num_paired_sections:,} of {result.num_sections:,} sections. "
         f"{result.num_formatted_phrases:,} phrases have formatting."
@@ -83,31 +79,36 @@ def import_book_text(
 ) -> BookSession:
     """Import an EPUB, UTF-8 text file, or pasted text through the console segmenters."""
     settings = _segmentation_settings(language, max_words, strategy_id, dialogue)
-    if source == "epub":
-        return _import_epub(epub_path, settings)
+    if source in ("epub", "plain_text"):
+        from tts_audiobook_tool.web_book_documents import import_book_document
 
-    title = ""
-    if source == "plain_text":
-        path = Path(text_path or "")
-        if path.suffix.lower() != ".txt" or not path.is_file():
-            raise WebBackendError("Choose a TXT file to import.")
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeError):
-            raise WebBackendError("Could not read the TXT file. Save it as UTF-8 and try again.") from None
-        title = path.stem
-    elif source == "manual":
-        text = pasted_text or ""
-    else:
+        path, suffix = (epub_path, ".epub") if source == "epub" else (text_path, ".txt")
+        if Path(path or "").suffix.lower() != suffix:
+            raise WebBackendError(f"Choose a file ending in {suffix}.")
+        return import_book_document(path, settings=settings)
+    if source != "manual":
         raise WebBackendError("Choose a text source.")
 
-    groups = _segment_text(text, settings)
+    groups = _segment_text(pasted_text or "", settings)
     if not groups:
         raise WebBackendError("The source contains no readable text.")
     book = ProjectTextIOUtil.make_import_book(
-        groups, settings.strategy, max_words, settings.language_code, dialogue, title, source,
+        groups, settings.strategy, max_words, settings.language_code, dialogue, "", source,
     )
     return new_book_session(book, project_language=settings.language_code)
+
+
+def import_browser_book(
+    source: str, document_path: str | None, pasted_text: str | None,
+    language: str | None, max_words: int, strategy_id: str, dialogue: bool,
+) -> BookSession:
+    """Import a detected book document or the separate pasted-text input."""
+    if source == "document":
+        from tts_audiobook_tool.web_book_documents import import_book_document
+
+        settings = _segmentation_settings(language, max_words, strategy_id, dialogue)
+        return import_book_document(document_path, settings=settings)
+    return import_book_text(source, None, None, pasted_text, language, max_words, strategy_id, dialogue)
 
 
 def _segment_text(text: str, settings: BookSegmentationSettings) -> list[PhraseGroup]:
@@ -115,26 +116,6 @@ def _segment_text(text: str, settings: BookSegmentationSettings) -> list[PhraseG
     return PhraseGrouper.text_to_groups(
         text, max_words, strategy=strategy, pysbd_lang=language, dialog_segmentation=dialogue,
     )
-
-
-def _import_epub(path: str | None, settings: BookSegmentationSettings) -> BookSession:
-    epub = Path(path or "")
-    if epub.suffix.lower() != ".epub" or not epub.is_file():
-        raise WebBackendError("Choose an EPUB file to import.")
-    language, max_words, strategy, dialogue = settings
-    try:
-        imported = EpubExtractor.import_epub(str(epub), max_words, strategy, language, dialog_segmentation=dialogue)
-    except Exception:
-        raise WebBackendError("The EPUB could not be read. Check that the file opens in an EPUB reader.") from None
-    if not imported.phrase_groups:
-        raise WebBackendError("The EPUB contains no readable text.")
-    book = ProjectTextIOUtil.make_import_book(
-        imported.phrase_groups, strategy, max_words, language, dialogue,
-        imported.book_title.strip() or epub.stem, "epub",
-        section_start_indices=imported.section_start_indices,
-        section_titles=[chapter.title for chapter in imported.chapters],
-    )
-    return new_book_session(book, warnings=tuple(imported.significant_warnings), project_language=language)
 
 
 def section_lines(session: BookSession, section: int) -> tuple[int, list[PhraseGroup]]:

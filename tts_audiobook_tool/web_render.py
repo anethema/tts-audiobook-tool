@@ -73,7 +73,7 @@ from tts_audiobook_tool.tts import Tts
 from tts_audiobook_tool.tts_models.breeze_base_model import BreezeBaseModel
 from tts_audiobook_tool.tts_models.model_spec import TtsBackendKind
 from tts_audiobook_tool.tts_models.tts_model_type import TtsModelType
-from tts_audiobook_tool.web_backend import UNIDENTIFIED_CAST_ROLES, canonical_cast_role
+from tts_audiobook_tool.web_backend import GENDER_DEFAULT_CAST_ROLES, canonical_cast_role, character_gender_cast_role
 from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettings, WebRuntimeSettingsError
 
 if TYPE_CHECKING:
@@ -166,6 +166,7 @@ class RenderVoice:
 _render_lock = threading.Lock()
 _CANCEL_GRACE_SECONDS = 2.0
 _RENDER_RECOVERY_RETRIES = 2
+_LOCAL_RESUME_BATCH_SIZE_LIMIT = 16
 _NARRATOR = "NARRATOR"
 
 # Initialize multiprocessing's exit hook first so it cannot join the
@@ -668,12 +669,17 @@ def _cast_book(
     default_voice = RenderVoice()
     narrator_voice = voices.get(narrator_id, voices.get(_NARRATOR, default_voice))
     character_references: dict[str, RenderVoice] = {}
-    if character_voices and session.roster:
+    if session.roster:
         model_id = BreezeBaseModel.INFO.id
         base_instructions = dict(narrator_voice.model_instructions)
         base_direction = base_instructions.get(model_id, narrator_voice.instructions).strip()
         for character in session.roster.characters:
-            if character.id not in voices and (instruction := character_voice_instruction(character)):
+            if character.id in voices:
+                continue
+            gender_role = character_gender_cast_role(character)
+            if gender_role is not None and gender_role in voices:
+                character_references[character.id] = voices[gender_role]
+            elif character_voices and (instruction := character_voice_instruction(character)):
                 instructions = {**base_instructions, model_id: "\n".join(filter(None, (base_direction, instruction)))}
                 character_references[character.id] = replace(
                     narrator_voice, model_instructions=tuple(instructions.items()),
@@ -712,7 +718,7 @@ def _cast_book(
 def _cast_voice_labels(session: BookSession, cast: dict[str, RenderVoice], references: list[RenderVoice]) -> list[str]:
     characters = session.roster.characters if session.roster else ()
     character_names = {character.id: character.name for character in characters}
-    character_names.update(UNIDENTIFIED_CAST_ROLES)
+    character_names.update(GENDER_DEFAULT_CAST_ROLES)
     roles_by_voice: dict[RenderVoice, list[str]] = {}
     for role, voice in cast.items():
         roles_by_voice.setdefault(voice, []).append(character_names.get(canonical_cast_role(role), role))
@@ -1005,6 +1011,17 @@ def _render_book_checkpoint(
             with staging as staging_dir, _generation_log(work, state.prefs.save_gen_log) as transcript:
                 effective_batch_size = batch_size
                 guard_first_batch = remote_selection is None and len(remaining) < total
+                if guard_first_batch and batch_size > _LOCAL_RESUME_BATCH_SIZE_LIMIT:
+                    effective_batch_size = _LOCAL_RESUME_BATCH_SIZE_LIMIT
+                    message = (
+                        f"Resuming local render at batch size {effective_batch_size} "
+                        f"(requested batch size {batch_size})."
+                    )
+                    L.i(message)
+                    if transcript is not None:
+                        transcript.write_lines([message])
+                    if on_console is not None:
+                        on_console(f"{message}\n")
                 retries_without_progress = 0
                 recovery_attempts = 0
                 while remaining:

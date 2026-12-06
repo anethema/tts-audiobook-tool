@@ -121,12 +121,22 @@ def test_optional_voice_sample_max_duration_is_generic_and_roundtrips(tmp_path, 
     assert next(spec for spec in specs if spec.id == model_id).ui["voice_sample_max_duration_s"] == duration
 
 
+@pytest.mark.parametrize("key", ["voice_sample_min_duration_s", "voice_sample_max_duration_s"])
 @pytest.mark.parametrize("duration", [None, True, "15", 0, -1, float("inf"), float("nan")])
-def test_voice_sample_max_duration_must_be_positive_and_finite(duration):
+def test_voice_sample_duration_must_be_positive_and_finite(key, duration):
     entry = _entry(read_catalog(CATALOG_PATH), "echo_tts_audiocpp")
-    entry["spec"]["ui"]["voice_sample_max_duration_s"] = duration
-    with pytest.raises(ValueError, match=r"spec\.ui\.voice_sample_max_duration_s: expected a positive finite number"):
+    entry["spec"]["ui"][key] = duration
+    with pytest.raises(ValueError, match=rf"spec\.ui\.{key}: expected a positive finite number"):
         parse_spec(entry)
+
+def test_voice_sample_min_duration_checks_model_maximum():
+    entry = _entry(read_catalog(CATALOG_PATH), "echo_tts_audiocpp")
+    entry["spec"]["ui"].update(voice_sample_min_duration_s=12, voice_sample_max_duration_s=15)
+    assert parse_spec(entry).ui["voice_sample_min_duration_s"] == 12
+    entry["spec"]["ui"]["voice_sample_max_duration_s"] = 11
+    with pytest.raises(ValueError, match="minimum exceeds maximum"):
+        parse_spec(entry)
+
 
 
 def test_shipped_voice_sample_duration_recommendations():

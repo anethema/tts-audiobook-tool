@@ -373,11 +373,13 @@ def test_cancelled_stuck_worker_is_shut_down(monkeypatch):
     assert calls == [("cancel", "job"), ("shutdown",)]
 
 
-def test_cast_uses_shared_voices_and_falls_back_to_the_named_narrator():
-    lines = ("Opening", "A named speaker", "A manual voice", "Unknown", "Uncast speaker",
-             "An unidentified woman", "An unidentified man", "Another unidentified man", "The custodian")
+def test_cast_uses_gender_defaults_after_explicit_assignments():
+    lines = ("Opening", "A cast character", "A line override", "Unknown", "An uncast woman",
+             "An unidentified woman", "An unidentified man", "Another unidentified man", "The custodian",
+             "An uncast man", "Another line override", "The narrator speaks", "A title", "An uncast character")
     book = Book([BookSection(phrase_groups=[
-        PhraseGroup(phrases=[Phrase(text=text, reason=Reason.SENTENCE)]) for text in lines
+        PhraseGroup(phrases=[Phrase(text=text, reason=Reason.SENTENCE)], is_dialog=index > 0)
+        for index, text in enumerate(lines)
     ])])
     speakers = {
         1: "ALEX",
@@ -388,18 +390,28 @@ def test_cast_uses_shared_voices_and_falls_back_to_the_named_narrator():
         6: "OTHER:unidentified male",
         7: "OTHER:UNIDENTIFIED_MALE",
         8: "OTHER:Custodian",
+        9: "TAYLOR",
+        10: "SAM",
+        11: "NINA",
+        12: NOT_SPEECH,
+        13: "KAI",
     }
+    cue = DeliveryCue("Hushed", "gasps")
     attributions = AttributionsFile((RangeAttribution(
         0, len(lines), UtteranceUtil.range_text_hash(book, 0, len(lines)),
-        tuple(UtteranceAttribution((line,), speaker) for line, speaker in speakers.items()),
+        tuple(UtteranceAttribution((line,), speaker, delivery=cue if line == 4 else None)
+              for line, speaker in speakers.items()),
     ),))
 
     manual = web_render.RenderVoice(name="Line voice")
     book.phrase_groups[2].voice_index = 12
+    book.phrase_groups[10].voice_index = 12
     roster = Roster((
-        RosterCharacter("NINA", "Nina", is_narrator=True),
-        RosterCharacter("ALEX", "Alex"),
-        RosterCharacter("SAM", "Sam"),
+        RosterCharacter("NINA", "Nina", gender="female", is_narrator=True),
+        RosterCharacter("ALEX", "Alex", gender="female"),
+        RosterCharacter("SAM", "Sam", gender=" Female ", voice_direction="Slightly brighter tone."),
+        RosterCharacter("TAYLOR", "Taylor", gender="male"),
+        RosterCharacter("KAI", "Kai", gender="nonbinary"),
     ))
     session = BookSession(book, "", roster=roster, attributions=attributions, line_voices={12: manual})
     nina = web_render.RenderVoice(instructions="Calm")
@@ -411,19 +423,29 @@ def test_cast_uses_shared_voices_and_falls_back_to_the_named_narrator():
         "OTHER:unidentified female": female, "OTHER:unidentified male": male,
     }
 
-    cast_book, voices = web_render._cast_book(session, cast)
+    cast_book, voices = web_render._cast_book(session, cast, performance_cues=True)
     assert voices == [nina, alex, manual, female, male]
-    assert [group.voice_index for group in cast_book.phrase_groups] == [0, 1, 2, 0, 0, 3, 4, 4, 0]
-    assert [group.voice_index for group in book.phrase_groups] == [0, 0, 12, 0, 0, 0, 0, 0, 0]
+    assert [group.voice_index for group in cast_book.phrase_groups] == [0, 1, 2, 0, 3, 3, 4, 4, 0, 4, 2, 0, 0, 0]
+    assert [group.voice_index for group in book.phrase_groups] == [0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0]
+    assert cast_book.phrase_groups[4].delivery == cue
     labels = web_render._cast_voice_labels(session, cast, voices)
-    assert "unidentified female" in labels[3].casefold()
-    assert "unidentified male" in labels[4].casefold()
-    assert "other:" not in labels[3].casefold()
-    assert "other:" not in labels[4].casefold()
+    assert "Default female voice" in labels[3]
+    assert "Default male voice" in labels[4]
 
-    cast_book, voices = web_render._cast_book(session, {"NINA": nina, "ALEX": web_render.RenderVoice()})
+    narrator_override = web_render.RenderVoice()
+    cast_book, voices = web_render._cast_book(
+        session, {**cast, "ALEX": narrator_override, "OTHER:unidentified male": narrator_override},
+        character_voices=True,
+    )
+    assert voices[:3] == [nina, manual, female]
+    assert [group.voice_index for group in cast_book.phrase_groups[:13]] == [0, 0, 1, 0, 2, 2, 0, 0, 0, 0, 1, 0, 0]
+    assert voices[cast_book.phrase_groups[13].voice_index].model_instructions == (
+        ("breeze_tts_2_local", "Calm\nThe speaker is nonbinary."),
+    )
+
+    cast_book, voices = web_render._cast_book(session, {"NINA": nina, "ALEX": narrator_override})
     assert voices == [nina, manual]
-    assert [group.voice_index for group in cast_book.phrase_groups] == [0, 0, 1, 0, 0, 0, 0, 0, 0]
+    assert [group.voice_index for group in cast_book.phrase_groups] == [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
 
 
 def test_only_effective_local_breeze_cues_change_render_checkpoint(monkeypatch, tmp_path):

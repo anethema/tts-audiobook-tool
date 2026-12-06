@@ -46,7 +46,8 @@ def _save_take(state, index, staging_dir="") -> Path:
     return Path(filename)
 
 
-def test_timeout_rescans_after_worker_stops_and_assembles_once(monkeypatch, session):
+@pytest.mark.parametrize(("batch_size", "resume_batch_size"), [(8, 8), (54, 16)])
+def test_timeout_rescans_after_worker_stops_and_assembles_once(monkeypatch, session, batch_size, resume_batch_size):
     requests = []
     pending_saves = []
     exports = []
@@ -84,7 +85,7 @@ def test_timeout_rescans_after_worker_stops_and_assembles_once(monkeypatch, sess
     monkeypatch.setattr(web_render.ModelWorker, "get_event", lambda **_: next(events))
     monkeypatch.setattr(web_render.ModelWorker, "shutdown", shutdown)
     monkeypatch.setattr(web_render, "_export_checkpoint", export)
-    render_settings = dict(validate_audio=False, batch_size=8)
+    render_settings = dict(validate_audio=False, batch_size=batch_size)
 
     assert web_render.render_book(session, {}, last_line=1, auto_concat=False, **render_settings) is None
     output = web_render.render_book(
@@ -92,7 +93,10 @@ def test_timeout_rescans_after_worker_stops_and_assembles_once(monkeypatch, sess
         runtime_settings=WebRuntimeSettings(save_generation_logs=True), **render_settings,
     )
 
-    assert requests == [({0}, 8, False), ({1, 2, 3}, 8, True), ({2, 3}, 4, True)]
+    retry_batch_size = resume_batch_size // 2
+    assert requests == [
+        ({0}, batch_size, False), ({1, 2, 3}, resume_batch_size, True), ({2, 3}, retry_batch_size, True),
+    ]
     assert not pending_saves
     assert len(set(checkpoint_dirs)) == 1
     assert exports == [Path(output)]
@@ -103,8 +107,14 @@ def test_timeout_rescans_after_worker_stops_and_assembles_once(monkeypatch, sess
         BookRenderTelemetry(4, 4),
         BookRenderTelemetry(4, 4, assembling=True),
     ]
-    assert "Last attempted lines 3-4" in "".join(console)
-    assert "batch size 4" in Path(latest_generation_log(session.project_dir)).read_text(encoding="utf-8")
+    console_text = "".join(console)
+    generation_log = Path(latest_generation_log(session.project_dir)).read_text(encoding="utf-8")
+    assert "Last attempted lines 3-4" in console_text
+    assert f"batch size {retry_batch_size}" in generation_log
+    if batch_size != resume_batch_size:
+        adjustment = f"batch size {resume_batch_size} (requested batch size {batch_size})"
+        assert adjustment in console_text
+        assert adjustment in generation_log
 
 
 def test_retry_limit_resets_only_when_more_audio_is_saved(monkeypatch, session):

@@ -7,8 +7,10 @@ import re
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
+from weakref import ref
 
 import gradio as gr
 
@@ -19,24 +21,29 @@ from tts_audiobook_tool.constants_config import (
     PROJECT_MAX_RETRIES_DEFAULT, PROJECT_MAX_RETRIES_MAX, PROJECT_MAX_RETRIES_MIN,
 )
 from tts_audiobook_tool.l import L
+from tts_audiobook_tool.speaker_assign.roster import name_key
 from tts_audiobook_tool.util import progress_eta_description
 from tts_audiobook_tool.web_abr_project import read_abr_project
-from tts_audiobook_tool.web_activity_panel import ACTIVITY_CSS, ActivityPanel, SessionActivity
+from tts_audiobook_tool.web_activity_panel import ACTIVITY_CSS, ActivityPanel, BookDownload, SessionActivity
 from tts_audiobook_tool.web_api_keys import StoredApiKeyError, forget_api_key, has_api_key, load_api_key, save_api_key
 from tts_audiobook_tool.web_backend import (
     DEFAULT_LLM_ENDPOINT,
     DEFAULT_OPENAI_MODEL,
     DEFAULT_REASONING_EFFORT,
+    GENDER_DEFAULT_CAST_ROLES,
     MAX_ANALYSIS_REQUESTS,
-    UNIDENTIFIED_CAST_ROLES,
     BookSession,
     WebBackendError,
     analyze_book_dialogue,
     book_cast_problem,
+    character_gender_cast_role,
     close_book_session,
     restore_session_analysis,
 )
 from tts_audiobook_tool.web_book_output_panel import create_book_output_panel
+from tts_audiobook_tool.web_book_outputs import automatic_export_matches_book, latest_automatic_book_export
+from tts_audiobook_tool.web_book_documents import BOOK_DOCUMENT_SUFFIXES, BookDocumentError, book_document_format
+from tts_audiobook_tool.web_character_labels import character_alias_label
 from tts_audiobook_tool.web_character_merge import merge_characters, suggest_duplicate_characters
 from tts_audiobook_tool.web_chat_panel import VoiceChatPanel
 from tts_audiobook_tool.web_dialogue import (
@@ -70,14 +77,25 @@ from tts_audiobook_tool.web_remote_models import REMOTE_MODEL_ID, WebRemoteTtsEr
 from tts_audiobook_tool.web_remote_panel import RemoteModelPanel
 from tts_audiobook_tool.web_runtime_panel import create_runtime_panel
 from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettingsError
+from tts_audiobook_tool.web_series_cast import (
+    DEFAULT_VOICE_SCOPE, SeriesCastError, apply_series_cast, list_series, selected_series_name, voice_scope_choices,
+)
+from tts_audiobook_tool.web_series_continuation import (
+    CONTINUATION_SOURCE, SeriesContinuationError, list_continuation_series,
+    open_series_continuation, preview_series_continuation,
+)
+from tts_audiobook_tool.web_series_sample_panel import SeriesSamplePanel
 from tts_audiobook_tool.web_session_store import bind_draft_workspace, has_draft, load_draft, save_draft
+from tts_audiobook_tool.web_studio_theme import STUDIO_CSS, studio_theme
 from tts_audiobook_tool.web_text_panel import SectionTextPanel, TextImportPanel
+from tts_audiobook_tool.web_tools import WebToolsError, _uploaded_file
 from tts_audiobook_tool.web_tools_panel import build_tools_panel
 from tts_audiobook_tool.web_voice_panel import VoicePanel, bind_transcription, voice_status
 from tts_audiobook_tool.web_voices import WebVoiceError, import_voices, load_voice, matching_voice_id
 
 
 TITLE = "TTS Audiobook Tool"
+AUDIOBOOK_READY = "Audiobook ready."
 PRIVATE_EVENT = {"api_visibility": "private", "concurrency_id": "local-work"}
 DRAFT_EVENT = {"api_visibility": "private", "concurrency_id": "browser-session-storage", "show_progress": "hidden"}
 # Read synchronously before Gradio submits its load request, including the first visit.
@@ -117,18 +135,7 @@ REASONING_EFFORTS = [
     ("Extra high", "xhigh"),
     ("Maximum", "max"),
 ]
-CSS = """
-.gradio-container { max-width: 1260px !important; }
-#app-heading { margin-bottom: 12px; }
-#app-heading h1 { letter-spacing: -0.045em; }
-#voice-settings { border: 1px solid var(--border-color-primary);
-                  border-radius: var(--radius-lg); padding: 16px; }
-#voice-settings h2 { font-size: 1.1rem; margin: 0; }
-#sample-players > div { flex: 1 1 275px; }
-#line-voice-picker > .wrap:has(> label) { display: grid; grid-template-columns: minmax(0, 1fr);
-                                         max-height: 25rem; overflow-y: auto; }
-#line-voice-picker label { align-items: baseline; overflow-wrap: anywhere; }
-""" + ACTIVITY_CSS
+CSS = STUDIO_CSS + ACTIVITY_CSS
 
 
 def _book_summary(session: BookSession) -> str:
@@ -150,22 +157,30 @@ def _cast_role_name(session: BookSession, role: str) -> str | None:
     if session.roster is None:
         return None
     character = session.roster.get(role)
-    return (character.name or character.id) if character is not None else UNIDENTIFIED_CAST_ROLES.get(role)
+    return (character.name or character.id) if character is not None else GENDER_DEFAULT_CAST_ROLES.get(role)
 
 
 def _review_components(session: BookSession | None, selected_role: str | None = None) -> tuple[dict, dict]:
     roster = session.roster if session is not None else None
     roster_characters = roster.characters if roster is not None else ()
+    labels = {
+        character.id: character_alias_label(character.name or character.id, character.aliases)
+        for character in roster_characters
+    }
     rows = [
-        [character.name, display_voice_direction(character.voice_direction)] for character in roster_characters
+        [labels[character.id], display_voice_direction(character.voice_direction)] for character in roster_characters
         if not character.is_narrator or character.name.strip().casefold() not in {"", "narrator", "the narrator"}
     ]
     choices = []
     if session is not None and session.book.sections:
-        choices.append(("Narrator", _narrator_role(session)))
-        choices.extend((character.name, character.id) for character in roster_characters if not character.is_narrator)
+        narrator = roster.narrator if roster is not None else None
+        narrator_aliases = narrator.aliases if narrator is not None else ()
+        choices.append((character_alias_label("Narrator", narrator_aliases), _narrator_role(session)))
+        choices.extend(
+            (labels[character.id], character.id) for character in roster_characters if not character.is_narrator
+        )
         if roster is not None:
-            choices.extend((label, role) for role, label in UNIDENTIFIED_CAST_ROLES.items())
+            choices.extend((label, role) for role, label in GENDER_DEFAULT_CAST_ROLES.items())
     return (
         gr.update(value=rows, visible=bool(rows)),
         gr.update(
@@ -205,6 +220,22 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             if cancel := running_jobs.get(activity_panel.session(request.session_hash)):
                 cancel.set()
 
+    key_saved = "**LLM key saved for this endpoint.**"
+    key_missing = "**No LLM key saved for this endpoint.**"
+
+    def saved_key_status(endpoint):
+        try:
+            return key_saved if has_api_key(endpoint or "") else key_missing
+        except StoredApiKeyError as exc:
+            return f"**Saved LLM key status unavailable.** {exc}"
+
+    def present_completed_download(session: BookSession | None, download: BookDownload):
+        if session is None or session.project_dir != download.project_dir:
+            return gr.skip(), gr.skip(), gr.skip()
+        if download.book() is not session.book and not automatic_export_matches_book(session, Path(download.source)):
+            return gr.skip(), gr.skip(), gr.skip()
+        return voice_status(AUDIOBOOK_READY), gr.update(value=download.cached, visible=True), gr.update(interactive=False)
+
     with gr.Blocks(title=TITLE, analytics_enabled=False, delete_cache=(3600, 86400)) as app:
         book = gr.State(None, delete_callback=close_book_session)
         browser_token = gr.Textbox(visible=False)
@@ -212,100 +243,208 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         cast = gr.State({})
         active_project = gr.State(None)
         model_settings = gr.State({})
-        imported_epub = gr.State(None)
-        gr.Markdown(f"# {TITLE}", elem_id="app-heading")
+        imported_document = gr.State(None)
+        with gr.Row(elem_id="studio-header"):
+            gr.HTML(
+                '<span class="studio-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>',
+                elem_id="studio-brand-mark", container=False,
+            )
+            gr.Markdown(f"# {TITLE}", elem_id="app-heading")
 
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=1, min_width=275, elem_id="voice-settings"):
+        with gr.Row(equal_height=False, elem_id="studio-workspace"):
+            with gr.Column(scale=1, min_width=275, elem_id="voice-settings", elem_classes="studio-card"):
                 voice_panel = VoicePanel()
 
-            with gr.Column(scale=3, min_width=345):
-                with gr.Tabs():
+            with gr.Column(scale=3, min_width=320, elem_id="studio-main"):
+                with gr.Tabs(elem_id="studio-tabs"):
                     with gr.Tab("Audiobook"):
-                        with gr.Group():
-                            text_import = TextImportPanel()
+                        with gr.Column(elem_classes="studio-card"):
+                            gr.Markdown("## Book", elem_classes="studio-card-heading")
+                            with gr.Row(equal_height=False, elem_classes="studio-book-sources"):
+                                with gr.Column(scale=3, min_width=250):
+                                    text_import = TextImportPanel()
+                                with gr.Column(scale=2, min_width=240, elem_classes="studio-projects"):
+                                    saved_projects = gr.Dropdown(
+                                        label="Saved project", choices=[], interactive=True,
+                                    )
+                                    open_project = gr.Button("Open project", interactive=False)
+                                    with gr.Accordion("Manage projects", open=False):
+                                        with gr.Row(visible=False) as console_projects_row:
+                                            console_projects = gr.Dropdown(
+                                                label="Console project", choices=[], interactive=True, scale=3
+                                            )
+                                            copy_console = gr.Button("Copy from console")
+                                            import_console_voices = gr.Button("Import console voices")
+                                        with gr.Row():
+                                            project_name = gr.Textbox(label="New project name", scale=3)
+                                            save_new = gr.Button("Save new project", interactive=False)
+                                        save_changes = gr.Button("Save changes", interactive=False)
+                                        open_folder = gr.Button("Open current project folder", size="sm")
+                                        with gr.Accordion("Create project from ABR settings", open=False):
+                                            abr_file = gr.File(label="ABR audiobook", file_types=[".flac", ".m4a", ".m4b"])
+                                            create_abr = gr.Button("Create project from ABR")
+                                    project_status = gr.Textbox(label="Project status", interactive=False, visible=False)
+                            with gr.Accordion("Continue from a recording", open=False) as continuation_panel:
+                                gr.Markdown("Use Upload document above to select the exact original book file.")
+                                with gr.Row():
+                                    continuation_series = gr.Dropdown(label="Recorded series", choices=[], interactive=True)
+                                    preview_continuation = gr.Button("Preview continuation")
+                                continuation_preview = gr.State(None)
+                                with gr.Group(visible=False) as continuation_details:
+                                    continuation_position = gr.Markdown()
+                                    last_spoken = gr.Textbox(label="Last matched passage", interactive=False, lines=2)
+                                    first_unread = gr.Textbox(label="Proposed unread start", interactive=False, lines=2)
+                                    confirm_continuation = gr.Button("Open as a new continuation book", variant="primary")
+                                continuation_status = gr.Textbox(label="Continuation status", interactive=False, visible=False)
                             summary = gr.Textbox(
-                                label="Book summary", interactive=False, lines=4, max_lines=12, visible=False
+                                label="Book summary", interactive=False, lines=3, max_lines=8, visible=False
                             )
-                        section_text = SectionTextPanel()
 
-                        with gr.Accordion("Saved projects", open=False):
-                            with gr.Row():
-                                saved_projects = gr.Dropdown(
-                                    label="Saved project", choices=[], interactive=True, scale=3
-                                )
-                                open_project = gr.Button("Open project", interactive=False)
-                            with gr.Row(visible=False) as console_projects_row:
-                                console_projects = gr.Dropdown(
-                                    label="Console project", choices=[], interactive=True, scale=3
-                                )
-                                copy_console = gr.Button("Copy from console")
-                                import_console_voices = gr.Button("Import console voices")
-                            with gr.Row():
-                                project_name = gr.Textbox(label="New project name", scale=3)
-                                save_new = gr.Button("Save new project", interactive=False)
-                            save_changes = gr.Button("Save changes", interactive=False)
-                            open_folder = gr.Button("Open current project folder", size="sm")
-                            with gr.Accordion("Create project from ABR settings", open=False):
-                                abr_file = gr.File(label="ABR audiobook", file_types=[".flac", ".m4a", ".m4b"])
-                                create_abr = gr.Button("Create project from ABR")
-                            project_status = gr.Textbox(label="Project status", interactive=False, visible=False)
-
-                        with gr.Accordion("Character voices", open=False):
-                            use_local_qwen = gr.Checkbox(
-                                label="Use local Qwen3.8-27B for book analysis", value=False,
-                                info="Downloads the Hugging Face UD-Q5_K_M model through local Ollama on first use "
-                                     "(about 21 GB). Starts at 16,384 tokens and retries larger chunks at 40,960. "
-                                     "Leave unchecked to use the configured LLM.",
-                            )
-                            local_thinking = gr.Dropdown(
-                                [("Medium", "medium"), ("Off", "off")], value=DEFAULT_LOCAL_THINKING,
-                                label="Local Qwen thinking", interactive=True, visible=False,
-                            )
-                            with gr.Row():
-                                api_key = gr.Textbox(
-                                    label="LLM API key", type="password", scale=3,
-                                    html_attributes=gr.InputHTMLAttributes(autocomplete="off"),
-                                )
-                                save_key = gr.Button("Save key", size="sm")
-                                forget_key = gr.Button("Forget saved key", size="sm")
-                            key_status = gr.Markdown()
-                            with gr.Row():
-                                llm_model = gr.Textbox(value=DEFAULT_OPENAI_MODEL, label="LLM model")
-                                effort = gr.Dropdown(
-                                    REASONING_EFFORTS, value=DEFAULT_REASONING_EFFORT, label="Reasoning effort",
-                                    info="Available levels vary by model.", interactive=True,
-                                )
-                            request_concurrency = gr.Slider(
-                                1, MAX_ANALYSIS_REQUESTS, step=1, precision=0, value=MAX_ANALYSIS_REQUESTS,
-                                label="Concurrent remote analysis requests",
-                                info="Identifies speakers in order and overlaps delivery cues. Choose 1 for a single combined request per chunk.",
-                            )
-                            with gr.Accordion("LLM endpoint and request settings", open=False):
-                                llm_endpoint = gr.Textbox(value=DEFAULT_LLM_ENDPOINT, label="Chat completions URL")
-                                llm_extra_params = gr.Textbox(
-                                    label="Extra parameters for book analysis (JSON)", lines=3,
-                                )
-                            character_voices = gr.Checkbox(
-                                label="Use subtle Breeze direction for unassigned characters", value=True,
-                                info="Use the narrator voice as the starting point in local Breeze TTS 2. "
-                                     "Book analysis identifies gender when supported by the text and may suggest a slight "
-                                     "change in tone or pace. Your voice assignments take precedence.",
-                            )
-                            analyze_performance_cues = gr.Checkbox(
-                                label="Ask the LLM for dialogue performance cues", value=True,
-                                info="Propose delivery directions and vocal events for local Breeze TTS 2.",
-                            )
-                            with gr.Row():
+                        with gr.Row(equal_height=False, elem_classes="studio-production"):
+                            with gr.Column(scale=1, min_width=260, elem_classes="studio-card"):
+                                gr.Markdown("## Character analysis", elem_classes="studio-card-heading")
                                 analyze = gr.Button("Analyze book", interactive=False)
                                 analysis_status = gr.Textbox(
-                                    label="Analysis status", interactive=False, visible=False, scale=3,
+                                    label="Analysis status", interactive=False, visible=False,
                                 )
-                            analysis_progress = gr.HTML(visible=False)
+                                analysis_progress = gr.HTML(visible=False)
+                                key_status = gr.Markdown(saved_key_status(DEFAULT_LLM_ENDPOINT), elem_id="llm-key-status")
+                                with gr.Accordion("Analysis settings", open=False):
+                                    use_local_qwen = gr.Checkbox(
+                                        label="Use local Qwen3.8-27B for book analysis", value=False,
+                                        info="Downloads the Hugging Face UD-Q5_K_M model through local Ollama on first use "
+                                             "(about 21 GB). Starts at 16,384 tokens and retries larger chunks at 40,960. "
+                                             "Leave unchecked to use the configured LLM.",
+                                    )
+                                    local_thinking = gr.Dropdown(
+                                        [("Medium", "medium"), ("Off", "off")], value=DEFAULT_LOCAL_THINKING,
+                                        label="Local Qwen thinking", interactive=True, visible=False,
+                                    )
+                                    with gr.Row():
+                                        api_key = gr.Textbox(
+                                            label="LLM API key", type="password", scale=3,
+                                            html_attributes=gr.InputHTMLAttributes(autocomplete="off"),
+                                        )
+                                        save_key = gr.Button("Save key", size="sm")
+                                        forget_key = gr.Button("Forget saved key", size="sm")
+                                    with gr.Row():
+                                        llm_model = gr.Textbox(value=DEFAULT_OPENAI_MODEL, label="LLM model")
+                                        effort = gr.Dropdown(
+                                            REASONING_EFFORTS, value=DEFAULT_REASONING_EFFORT, label="Reasoning effort",
+                                            info="Available levels vary by model.", interactive=True,
+                                        )
+                                    request_concurrency = gr.Slider(
+                                        1, MAX_ANALYSIS_REQUESTS, step=1, precision=0, value=MAX_ANALYSIS_REQUESTS,
+                                        label="Concurrent remote analysis requests",
+                                        info="Identifies speakers in order and overlaps delivery cues. Choose 1 for a single combined request per chunk.",
+                                    )
+                                    with gr.Accordion("LLM endpoint and request settings", open=False):
+                                        llm_endpoint = gr.Textbox(value=DEFAULT_LLM_ENDPOINT, label="Chat completions URL")
+                                        llm_extra_params = gr.Textbox(
+                                            label="Extra parameters for book analysis (JSON)", lines=3,
+                                        )
+                                    character_voices = gr.Checkbox(
+                                        label="Use subtle Breeze direction for unassigned characters", value=False,
+                                        info="Use the narrator voice as the starting point in local Breeze TTS 2. "
+                                             "Book analysis identifies gender when supported by the text and may suggest a slight "
+                                             "change in tone or pace. Your voice assignments take precedence.",
+                                    )
+                                    analyze_performance_cues = gr.Checkbox(
+                                        label="Ask the LLM for dialogue performance cues", value=True,
+                                        info="Propose delivery directions and vocal events for local Breeze TTS 2.",
+                                    )
+                                with gr.Row():
+                                    series_scope = gr.Dropdown(
+                                        label="Voice library scope", choices=voice_scope_choices(),
+                                        value=DEFAULT_VOICE_SCOPE, min_width=147, interactive=True,
+                                    )
+                                    apply_series = gr.Button(
+                                        "Apply series cast", interactive=False, min_width=120,
+                                    )
+                                series_status = gr.Textbox(
+                                    label="Series cast results", lines=2, max_lines=8, interactive=False, visible=False,
+                                )
+                                cast_role = gr.Dropdown(
+                                    label="Role to cast", choices=[], interactive=True, visible=False,
+                                    info="Default voices apply to matching dialogue without a line or character assignment.",
+                                )
+                                with gr.Group(visible=False) as cast_editor:
+                                    cast_mode = gr.Radio(
+                                        [("Saved voice", "saved"), ("Use narrator voice", "narrator"),
+                                         ("Custom voice", "custom"), ("Automatic", "auto")],
+                                        value="saved", label="Voice source", interactive=True,
+                                    )
+                                    cast_library_voice = gr.Dropdown(label="Choose a saved voice", choices=[], interactive=True)
+                                    cast_status = gr.Textbox(label="Casting status", interactive=False, visible=False)
+                                    with gr.Accordion("Character reference and transcript", open=True, visible=False) as cast_details:
+                                        cast_reference = gr.Audio(
+                                            sources=["upload", "microphone"], type="filepath", editable=False,
+                                            label="Character reference audio", buttons=[],
+                                        )
+                                        cast_transcript = gr.Textbox(
+                                            label="Character reference transcript", lines=2, interactive=True,
+                                        )
+                                        cast_transcription_status = gr.Textbox(
+                                            label="Character transcription status", interactive=False, visible=False,
+                                        )
+                                        transcribe_cast = gr.Button("Retry character transcription", size="sm")
+                                        cast_instructions = gr.Textbox(label="Default delivery instructions", lines=2)
+                                    save_cast = gr.Button("Save assignment")
+                                    cast_draft = gr.State(RenderVoice())
+                                    cast_draft_role = gr.State(None)
+                                cast_language = gr.Textbox(value="en", visible=False)
+
+                            with gr.Column(scale=1, min_width=275, elem_classes="studio-card"):
+                                gr.Markdown("## Audiobook generation", elem_classes="studio-card-heading")
+                                book_model = gr.Dropdown(
+                                    choices=model_choices, value=default_model, label="Speech model", interactive=True
+                                )
+                                with gr.Row():
+                                    generate_book = gr.Button(
+                                        "Generate or resume audiobook", variant="primary", interactive=False, scale=3, min_width=164,
+                                    )
+                                    stop_book = gr.Button(
+                                        "Stop generation", variant="stop", interactive=False, scale=1, min_width=120,
+                                    )
+                                book_progress = gr.HTML(visible=False)
+                                book_status = gr.Textbox(label="Audiobook status", interactive=False, visible=False)
+                                audiobook = gr.DownloadButton("Download M4B", visible=False, size="md")
+                                with gr.Accordion("Generation settings", open=False):
+                                    use_performance_cues = gr.Checkbox(
+                                        label="Use saved Breeze performance cues", value=True,
+                                        info="For local Breeze TTS 2 generation and realtime playback.",
+                                    )
+                                    validate_audio = gr.Checkbox(value=True, label="Validate audio with Whisper")
+                                    with gr.Row():
+                                        validation_strictness = gr.Dropdown(
+                                            choices=[("Recommended", ""), *((item.label, item.id) for item in Strictness)],
+                                            value="", label="Validation tolerance", interactive=True,
+                                        )
+                                        max_retries = gr.Number(
+                                            value=PROJECT_MAX_RETRIES_DEFAULT, precision=0, minimum=PROJECT_MAX_RETRIES_MIN,
+                                            maximum=PROJECT_MAX_RETRIES_MAX, label="Maximum retries",
+                                        )
+                                        batch_size = gr.Number(
+                                            value=PROJECT_BATCH_SIZE_DEFAULT, precision=0, minimum=1,
+                                            maximum=PROJECT_BATCH_SIZE_MAX, label="Batch size",
+                                        )
+                                    use_recommended_batch = gr.Button("Use recommended batch size", size="sm")
+                                    auto_concat = gr.Checkbox(value=True, label="Export M4B when all lines are ready")
+                                    with gr.Row():
+                                        first_line = gr.Number(value=1, precision=0, minimum=1, label="First line")
+                                        last_line = gr.Number(
+                                            value=None, precision=0, minimum=1, label="Last line", info="Blank for end of book.",
+                                        )
+                                    regenerate_lines = gr.Checkbox(value=False, label="Generate new takes for this range")
+
+                        with gr.Column(elem_id="studio-tools"):
+                            section_text = SectionTextPanel(text_import.document)
                             characters = gr.Dataframe(
                                 label="Identified characters",
                                 headers=["Character", "Voice direction"], datatype="str",
+                                column_widths=["55%", "45%"],
                                 interactive=False,
+                                wrap=True,
                                 max_height=340,
                                 visible=False,
                             )
@@ -326,34 +465,6 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                                     preview_merge = gr.Button("Review merge", size="sm")
                                     confirm_merge = gr.Button("Confirm merge", size="sm", interactive=False)
                                 merge_draft = gr.State(None)
-                            cast_role = gr.Dropdown(
-                                label="Character to cast", choices=[], interactive=True, visible=False
-                            )
-                            with gr.Group(visible=False) as cast_editor:
-                                cast_mode = gr.Radio(
-                                    [("Saved voice", "saved"), ("Use narrator voice", "narrator"),
-                                     ("Custom voice", "custom"), ("Automatic", "auto")],
-                                    value="saved", label="Voice source", interactive=True,
-                                )
-                                cast_library_voice = gr.Dropdown(label="Choose a saved voice", choices=[], interactive=True)
-                                cast_status = gr.Textbox(label="Casting status", interactive=False, visible=False)
-                                with gr.Accordion("Character reference and transcript", open=True, visible=False) as cast_details:
-                                    cast_reference = gr.Audio(
-                                        sources=["upload", "microphone"], type="filepath", editable=False,
-                                        label="Character reference audio", buttons=[],
-                                    )
-                                    cast_transcript = gr.Textbox(
-                                        label="Character reference transcript", lines=2, interactive=True,
-                                    )
-                                    cast_transcription_status = gr.Textbox(
-                                        label="Character transcription status", interactive=False, visible=False,
-                                    )
-                                    transcribe_cast = gr.Button("Retry character transcription", size="sm")
-                                    cast_instructions = gr.Textbox(label="Default delivery instructions", lines=2)
-                                save_cast = gr.Button("Save assignment")
-                                cast_draft = gr.State(RenderVoice())
-                                cast_draft_role = gr.State(None)
-
                             with gr.Accordion("Review dialogue assignments", open=False, visible=False) as review_panel:
                                 review_section = gr.Dropdown(label="Book section", choices=[], interactive=True)
                                 review_lines = gr.Dataframe(
@@ -375,49 +486,11 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                                 review_status = gr.Textbox(label="Dialogue review status", interactive=False, visible=False)
                                 gr.Markdown("For a saved project, use **Save changes** to keep your corrections.")
                             line_voice_panel = LineVoicePanel()
-                            cast_language = gr.Textbox(value="en", visible=False)
+                            create_book_output_panel(book, private_event=PRIVATE_EVENT)
+                            playback_panel = PlaybackPanel()
 
-                        with gr.Group():
-                            book_model = gr.Dropdown(
-                                choices=model_choices, value=default_model, label="Speech model", interactive=True
-                            )
-                            with gr.Accordion("Generation settings", open=False):
-                                use_performance_cues = gr.Checkbox(
-                                    label="Use saved Breeze performance cues", value=True,
-                                    info="For local Breeze TTS 2 generation and realtime playback.",
-                                )
-                                validate_audio = gr.Checkbox(value=True, label="Validate audio with Whisper")
-                                with gr.Row():
-                                    validation_strictness = gr.Dropdown(
-                                        choices=[("Recommended", ""), *((item.label, item.id) for item in Strictness)],
-                                        value="", label="Validation tolerance", interactive=True,
-                                    )
-                                    max_retries = gr.Number(
-                                        value=PROJECT_MAX_RETRIES_DEFAULT, precision=0, minimum=PROJECT_MAX_RETRIES_MIN,
-                                        maximum=PROJECT_MAX_RETRIES_MAX, label="Maximum retries",
-                                    )
-                                    batch_size = gr.Number(
-                                        value=PROJECT_BATCH_SIZE_DEFAULT, precision=0, minimum=1,
-                                        maximum=PROJECT_BATCH_SIZE_MAX, label="Batch size",
-                                    )
-                                use_recommended_batch = gr.Button("Use recommended batch size", size="sm")
-                                auto_concat = gr.Checkbox(value=True, label="Export M4B when all lines are ready")
-                                with gr.Row():
-                                    first_line = gr.Number(value=1, precision=0, minimum=1, label="First line")
-                                    last_line = gr.Number(
-                                        value=None, precision=0, minimum=1, label="Last line", info="Blank for end of book.",
-                                    )
-                                regenerate_lines = gr.Checkbox(value=False, label="Generate new takes for this range")
-                            with gr.Row():
-                                generate_book = gr.Button(
-                                    "Generate or resume audiobook", variant="primary", interactive=False,
-                                )
-                                stop_book = gr.Button("Stop generation", variant="stop", interactive=False)
-                            book_progress = gr.HTML(visible=False)
-                            book_status = gr.Textbox(label="Audiobook status", interactive=False, visible=False)
-                            audiobook = gr.DownloadButton("Download M4B", visible=False)
-                        create_book_output_panel(book, private_event=PRIVATE_EVENT)
-                        playback_panel = PlaybackPanel()
+                    with gr.Tab("Series Builder", elem_id="series-builder-tab"):
+                        series_samples = SeriesSamplePanel()
 
                     with gr.Tab("Text Sample"):
                         sample_text = gr.Textbox(
@@ -461,39 +534,33 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                     with gr.Tab("Settings"):
                         runtime_panel = create_runtime_panel(book, private_event=PRIVATE_EVENT, app=app)
 
-                activity_panel.bind(app, book_progress, analysis_progress)
+                activity_panel.bind(
+                    app, book_progress, analysis_progress, book,
+                    download_outputs=[book_status, audiobook, stop_book], present_download=present_completed_download,
+                )
 
-        voice_panel.bind(app, cast_library_voice, event_options=PRIVATE_EVENT)
+        voice_panel.bind(app, cast_library_voice, series_scope=series_scope, event_options=PRIVATE_EVENT)
         text_import.bind(event_options=PRIVATE_EVENT)
-        line_voice_panel.bind(app, book, event_options=PRIVATE_EVENT)
+        line_voice_panel.bind(app, book, event_options=PRIVATE_EVENT, series_scope=series_scope)
         remote_panel.bind(event_options=PRIVATE_EVENT)
-
-        key_saved = "API key saved for this endpoint."
-        key_missing = "No API key saved for this endpoint."
-
-        def saved_key_status(endpoint):
-            try:
-                return key_saved if has_api_key(endpoint or "") else key_missing
-            except StoredApiKeyError as exc:
-                return str(exc)
 
         def save_llm_key(endpoint, key):
             try:
                 save_api_key(endpoint or "", key or "")
             except StoredApiKeyError as exc:
-                return gr.skip(), str(exc)
+                return gr.skip(), f"{saved_key_status(endpoint)}\n\n{exc}"
             return "", key_saved
 
         def forget_llm_key(endpoint):
             try:
                 forget_api_key(endpoint or "")
             except StoredApiKeyError as exc:
-                return str(exc)
+                return f"{saved_key_status(endpoint)}\n\n{exc}"
             return key_missing
 
         key_events = {**PRIVATE_EVENT, "show_progress": "hidden"}
-        app.load(saved_key_status, [llm_endpoint], [key_status], **key_events)
-        llm_endpoint.change(saved_key_status, [llm_endpoint], [key_status], **key_events)
+        app.load(saved_key_status, [llm_endpoint], [key_status], queue=False, **key_events)
+        llm_endpoint.change(saved_key_status, [llm_endpoint], [key_status], queue=False, **key_events)
         save_key.click(save_llm_key, [llm_endpoint, api_key], [api_key, key_status], **key_events)
         forget_key.click(forget_llm_key, [llm_endpoint], [key_status], **key_events)
 
@@ -510,7 +577,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             character_voices=character_voices,
         )
 
-        def present_book(session, voices, problem=None):
+        def present_book(session, voices, problem=None, *, saved_export=None):
             table, roles = _review_components(session)
             has_text = session is not None and bool(session.book.sections)
             notice = f"{session.attribution_notice} {session.analysis_recovery_notice}".strip() if session else ""
@@ -524,14 +591,14 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 voice_status(notice or None),
                 gr.update(interactive=has_text),
                 gr.update(interactive=has_text and bool(model_choices)),
-                gr.update(value=None, visible=False),
-                gr.update(value=None, visible=False),
+                voice_status(AUDIOBOOK_READY if saved_export else None),
+                gr.update(value=saved_export, visible=bool(saved_export)),
                 1, None, False,
             )
 
         def load_book(previous: BookSession | None, active_id: str | None, request: gr.Request,
-                      source, epub_path, text_path, pasted, language, max_words, strategy, dialogue,
-                      previous_epub, browser_id):
+                      source, document_path, pasted, language, max_words, strategy, dialogue,
+                      previous_document, browser_id):
             def keep_book(message):
                 return (*[gr.skip()] * (len(import_outputs) - 1), voice_status(message), *[gr.skip()] * 5)
 
@@ -541,31 +608,39 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 recovery_token = token or browser_id
                 if previous is None and recovery_token and has_draft(recovery_token):
                     return keep_book("Reload this page to restore your saved session before importing another book.")
-                settings = ((language or "").strip().lower(), max_words, strategy, dialogue)
-                same_settings = (previous is not None and previous.book.text_source_kind == source
-                                 and text_import.restore_settings(previous) == settings)
-                same_message = "This book is already open with these segmentation settings. Your current work is intact."
-                if same_settings and source == "epub" and previous_epub and epub_path:
-                    try:
-                        # Gradio owns immutable upload paths. Restored assets can have a different filename.
-                        if epub_path == previous_epub or filecmp.cmp(epub_path, previous_epub, shallow=False):
-                            return keep_book(same_message)
-                    except OSError:
-                        previous_epub = None
-                session = text_import.import_book(
-                    source, epub_path, text_path, pasted, language, max_words, strategy, dialogue,
+                document = (
+                    str(_uploaded_file(document_path, text_import.document.GRADIO_CACHE, BOOK_DOCUMENT_SUFFIXES))
+                    if source == "document" else None
                 )
-            except (WebBackendError, WebProjectError) as exc:
+                settings = ((language or "").strip().lower(), max_words, strategy, dialogue)
+                previous_kind = previous.book.text_source_kind if previous is not None else ""
+                same_source_mode = (
+                    previous_kind in ("epub", "plain_text") if source == "document" else previous_kind == "manual"
+                )
+                same_settings = previous is not None and same_source_mode and text_import.restore_settings(previous) == settings
+                same_message = "This book is already open with these segmentation settings. Your current work is intact."
+                if same_settings and previous_document and document:
+                    try:
+                        if book_document_format(document) == book_document_format(previous_document) and (
+                            document == previous_document or filecmp.cmp(document, previous_document, shallow=False)
+                        ):
+                            return keep_book(same_message)
+                    except (BookDocumentError, OSError):
+                        previous_document = None
+                session = text_import.import_book(source, document, pasted, language, max_words, strategy, dialogue)
+            except (WebBackendError, WebProjectError, WebToolsError) as exc:
                 problem = str(exc)
             except Exception:
                 problem = "Could not import the book text."
             else:
-                if same_settings and (source != "epub" or not previous_epub):
+                if same_settings and (source == "manual" or not previous_document):
                     before, after = previous.book, session.book
-                    if (before.title == after.title and before.section_start_indices() == after.section_start_indices()
+                    if (before.text_source_kind == after.text_source_kind and before.title == after.title
+                            and before.section_start_indices() == after.section_start_indices()
                             and [s.title for s in before.sections] == [s.title for s in after.sections]
                             and len(before.phrase_groups) == len(after.phrase_groups)
                             and all(a.is_dialog == b.is_dialog and a.phrases == b.phrases
+                                    and all(left.fmt == right.fmt for left, right in zip(a.phrases, b.phrases, strict=True))
                                     for a, b in zip(before.phrase_groups, after.phrase_groups, strict=True))):
                         close_book_session(session)
                         return keep_book(same_message)
@@ -584,16 +659,18 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                         close_book_session(session)
                         return keep_book(f"Could not prepare the session workspace. {exc}")
                 close_book_session(previous)
-                source_epub = epub_path if source == "epub" else None
-                delivery_default = True if previous is not None and not using_template else gr.skip()
-                return (
-                    *present_book(session, {}),
-                    project_id, gr.update(interactive=True), gr.update(interactive=bool(project_id)),
-                    gr.update(value=None, visible=False),
-                    source_epub, gr.skip() if source_epub else gr.update(value=None),
-                    delivery_default, delivery_default, delivery_default,
+                return present_import(
+                    session, project_id, document, use_new_defaults=previous is not None and not using_template,
                 )
             return keep_book(problem)
+
+        def present_import(session, project_id, source_document, *, use_new_defaults: bool):
+            cue_settings = (True, False, True) if use_new_defaults else (gr.skip(), gr.skip(), gr.skip())
+            return (
+                *present_book(session, {}),
+                project_id, gr.update(interactive=True), gr.update(interactive=bool(project_id)),
+                voice_status(), source_document, gr.skip() if source_document else gr.update(value=None), *cue_settings,
+            )
 
         book_outputs = [
             book, cast, summary, characters, cast_role, cast_editor, analysis_status,
@@ -601,10 +678,13 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         ]
         project_actions = [active_project, save_new, save_changes, project_status]
         import_outputs = [*book_outputs, *project_actions]
+        imported_book_outputs = [
+            *import_outputs, imported_document, text_import.document,
+            use_performance_cues, character_voices, analyze_performance_cues,
+        ]
         imported_book = text_import.load.click(
-            load_book, [book, active_project, *text_import.inputs, imported_epub, browser_token],
-            [*import_outputs, imported_epub, text_import.epub,
-             use_performance_cues, character_voices, analyze_performance_cues], **PRIVATE_EVENT,
+            load_book, [book, active_project, *text_import.inputs, imported_document, browser_token],
+            imported_book_outputs, **PRIVATE_EVENT,
         )
 
         def refresh_projects(selected=None):
@@ -627,22 +707,28 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             )
 
         def present_project_snapshot(loaded, saved_id, name, message):
-            source = text_import.epub.move_resource_to_block_cache(loaded.source_epub)
+            kind = loaded.session.book.text_source_kind
+            saved_source = getattr(loaded, "source_document", None) or loaded.source_epub
+            source = text_import.document.move_resource_to_block_cache(saved_source) if kind != "manual" else None
+            has_document = kind in {"epub", "plain_text", CONTINUATION_SOURCE} or source is not None
             narrator_fields = voice_panel.show(loaded.narrator)
+            saved_export = None
+            try:
+                if export := latest_automatic_book_export(loaded.session):
+                    saved_export = audiobook.move_resource_to_block_cache(export)
+            except OSError as exc:
+                L.w(f"Could not prepare the saved audiobook download: {exc}")
+                message += " Could not prepare the saved audiobook download."
             installed = loaded.model_id in model_labels
             if not installed:
                 message += " Choose an installed speech model to generate audio."
-            source_kind = loaded.session.book.text_source_kind
-            if source_kind not in {"epub", "plain_text", "manual"}:
-                source_kind = "epub" if source else "manual"
             return (
-                *present_book(loaded.session, loaded.voices),
+                *present_book(loaded.session, loaded.voices, saved_export=saved_export),
                 saved_id, gr.update(interactive=True), gr.update(interactive=saved_id is not None),
                 gr.update(value=message, visible=True),
-                source, source_kind,
-                gr.update(value=source, visible=source_kind == "epub"),
-                gr.update(value=None, visible=source_kind == "plain_text"),
-                gr.update(value="", visible=source_kind == "manual"),
+                source, "document" if has_document else "manual",
+                gr.update(value=source, visible=has_document),
+                gr.update(value="", visible=not has_document),
                 *text_import.restore_settings(loaded.session),
                 *narrator_fields, *voice_panel.reset_selection(), voice_status(),
                 loaded.model_id if installed else None,
@@ -651,7 +737,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 loaded.strictness, loaded.max_retries, loaded.auto_concat,
                 getattr(loaded, "performance_cues", False),
                 getattr(loaded, "character_voices", False),
-                getattr(loaded, "analyze_performance_cues", False),
+                getattr(loaded, "analyze_performance_cues", True),
             )
 
         def open_project_snapshot(project_id, previous, *, from_console=False, token=None):
@@ -688,13 +774,13 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 project_id, previous, from_console=True, token=activity_panel.browser_for(request.session_hash),
             )
 
-        def import_console_library(project_id, selected, cast_selected):
+        def import_console_library(project_id, selected, cast_selected, series):
             loaded = None
             try:
                 loaded = load_console_project(project_id or "", model_choices=model_choices)
                 summaries = import_voices(loaded.named_voices, upload_root=loaded.session.project_dir)
-                updates = voice_panel.refresh(selected, cast_selected)
-            except (WebLegacyProjectError, WebVoiceError) as exc:
+                updates = voice_panel.refresh(selected, cast_selected, series=series)
+            except (SeriesCastError, WebLegacyProjectError, WebVoiceError) as exc:
                 return *[gr.skip()] * len(voice_library_outputs), voice_status(str(exc))
             finally:
                 if loaded is not None:
@@ -712,7 +798,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                     raise WebProjectError("Import book text first.")
                 saved = operation(
                     destination or "", session, narrator=voice_panel.snapshot(*narrator_fields),
-                    voices=voices, model_id=model or "", source_epub=source,
+                    voices=voices, model_id=model or "", source_document=source,
                     validate_audio=validate, batch_size=batch or PROJECT_BATCH_SIZE_DEFAULT,
                     model_options=settings,
                     strictness=strictness, max_retries=retries, auto_concat=export,
@@ -745,7 +831,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
 
         app.load(discover_console_projects, outputs=[console_projects_row, console_projects], **PRIVATE_EVENT)
         opened_project_outputs = [
-            *import_outputs, imported_epub, text_import.source, text_import.epub, text_import.text_file,
+            *import_outputs, imported_document, text_import.source, text_import.document,
             text_import.pasted_text, *text_import.settings_outputs, *voice_panel.outputs, *voice_panel.selection_outputs,
             voice_panel.library_status, book_model,
             validate_audio, batch_size, project_name, model_settings, validation_strictness, max_retries, auto_concat,
@@ -766,7 +852,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                     name or "", template.session, narrator=template.narrator, voices={}, model_id=template.model_id,
                     model_options=template.model_options, batch_size=template.batch_size, strictness=template.strictness,
                     max_retries=template.max_retries, auto_concat=template.auto_concat,
-                    performance_cues=True, character_voices=True, analyze_performance_cues=True,
+                    performance_cues=True, character_voices=False, analyze_performance_cues=True,
                 )
             except WebProjectError as exc:
                 updates = [gr.skip()] * len(opened_project_outputs)
@@ -799,11 +885,11 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         open_folder.click(show_project_folder, active_project, project_status, **PRIVATE_EVENT)
         voice_library_outputs = [*voice_panel.selection_outputs, cast_library_voice]
         import_console_voices.click(
-            import_console_library, [console_projects, voice_panel.selected, cast_library_voice],
+            import_console_library, [console_projects, voice_panel.selected, cast_library_voice, series_scope],
             [*voice_library_outputs, project_status], **PRIVATE_EVENT,
         )
         persist_inputs = [
-            book, cast, book_model, imported_epub, validate_audio, batch_size, model_settings,
+            book, cast, book_model, imported_document, validate_audio, batch_size, model_settings,
             validation_strictness, max_retries, auto_concat,
             use_performance_cues, character_voices, analyze_performance_cues, *voice_panel.inputs,
         ]
@@ -830,7 +916,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             controls = dict(zip(draft_controls, fields[n:], strict=True))
             return session, dict(
                 active_project_id=active_id, project_name=name or "", voices=voices, model_id=model or "",
-                source_epub=source, validate_audio=validate, batch_size=batch or PROJECT_BATCH_SIZE_DEFAULT,
+                source_document=source, validate_audio=validate, batch_size=batch or PROJECT_BATCH_SIZE_DEFAULT,
                 model_options=settings, strictness=strictness, max_retries=retries, auto_concat=export,
                 performance_cues=performance_cues, character_voices=character_directions,
                 analyze_performance_cues=analysis_cues, narrator=narrator, controls=controls,
@@ -1048,28 +1134,37 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         cast_outputs = [cast, *cast_fields]
         narrator_cast_outputs = [*voice_panel.outputs, *voice_panel.selection_outputs, voice_panel.library_status]
 
-        def cast_fields_for(role, voice, message, *, mode="saved", selected=None, is_narrator=False):
+        def cast_fields_for(role, voice, message, *, mode="saved", selected=None, is_narrator=False, series=None):
+            voice_picker = gr.update(value=selected, visible=mode == "saved")
+            if series is not None:
+                voice_picker["choices"] = voice_panel.cast_choices(selected, series)
             return (
                 gr.update(value=mode, visible=not is_narrator),
-                gr.update(value=selected, visible=mode == "saved"), gr.update(visible=mode == "custom"),
+                voice_picker, gr.update(visible=mode == "custom"),
                 cast_reference.move_resource_to_block_cache(voice.reference_path),
                 gr.update(value=voice.transcript, interactive=True), voice.instructions,
                 voice, role, voice_status(), voice_status(message),
             )
 
-        def unassigned_cast_message(session, role, role_name, use_character_voices):
+        def unassigned_cast_message(session, voices, role, role_name, use_character_voices):
+            if role in GENDER_DEFAULT_CAST_ROLES:
+                return f"{role_name} is unassigned. Matching dialogue uses automatic casting."
             character = session.roster.get(role) if session.roster is not None else None
-            if use_character_voices and character is not None and character_voice_instruction(character):
-                return f"{role_name} uses the narrator voice with subtle character direction in local Breeze TTS 2."
+            if character is not None:
+                default_role = character_gender_cast_role(character)
+                if default_role is not None and default_role in voices:
+                    return f"{role_name} uses the {GENDER_DEFAULT_CAST_ROLES[default_role].lower()}."
+                if use_character_voices and character_voice_instruction(character):
+                    return f"{role_name} uses the narrator voice with subtle character direction in local Breeze TTS 2."
             return f"{role_name} uses the narrator voice by default."
 
-        def show_cast_voice(role, voices, session, narrator_selected, narrator_name, use_character_voices):
+        def show_cast_voice(role, voices, session, narrator_selected, narrator_name, use_character_voices, series=None):
             if role is None or session is None:
                 return gr.update(visible=False), *cast_fields_for(None, RenderVoice(), None)
             if role == _narrator_role(session):
-                message = f"Narrator uses {narrator_name}." if narrator_name else "Narrator uses the voice in Voice settings."
+                message = f"Narrator uses {narrator_name}." if narrator_name else "Choose a narrator voice."
                 return gr.update(visible=True), *cast_fields_for(
-                    role, RenderVoice(), message, selected=narrator_selected, is_narrator=True,
+                    role, RenderVoice(), message, selected=narrator_selected, is_narrator=True, series=series,
                 )
             role_name = _cast_role_name(session, role)
             if role_name is None:
@@ -1077,10 +1172,11 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             voice = voices.get(role)
             if voice is None:
                 fields = cast_fields_for(
-                    role, RenderVoice(), unassigned_cast_message(session, role, role_name, use_character_voices),
+                    role, RenderVoice(), unassigned_cast_message(session, voices, role, role_name, use_character_voices),
+                    series=series,
                 )
             elif voice == RenderVoice():
-                fields = cast_fields_for(role, voice, f"{role_name} uses the narrator voice.", mode="narrator")
+                fields = cast_fields_for(role, voice, f"{role_name} uses the narrator voice.", mode="narrator", series=series)
             else:
                 selected = matching_voice_id(voice)
                 if selected is not None:
@@ -1091,14 +1187,14 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                     message = f"{role_name} uses a custom voice."
                 try:
                     fields = cast_fields_for(
-                        role, voice, message, mode="saved" if voice.name else "custom", selected=selected,
+                        role, voice, message, mode="saved" if voice.name else "custom", selected=selected, series=series,
                     )
                 except OSError:
                     fields = cast_fields_for(role, RenderVoice(), f"Could not open the voice assigned to {role_name}.")
             return gr.update(visible=True), *fields
 
         cast_role.change(
-            show_cast_voice, [cast_role, cast, book, voice_panel.selected, voice_panel.name, character_voices],
+            show_cast_voice, [cast_role, cast, book, voice_panel.selected, voice_panel.name, character_voices, series_scope],
             [cast_editor, *cast_fields], **PRIVATE_EVENT,
         )
 
@@ -1108,7 +1204,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             role_name = _cast_role_name(session, role)
             if role_name is None:
                 return gr.skip()
-            return voice_status(unassigned_cast_message(session, role, role_name, use_character_voices))
+            return voice_status(unassigned_cast_message(session, voices, role, role_name, use_character_voices))
 
         character_voices.input(
             refresh_unassigned_cast_status, [*cast_inputs, character_voices], cast_status,
@@ -1119,11 +1215,13 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             cast_mode, [cast_library_voice, cast_details], show_progress="hidden", **PRIVATE_EVENT,
         )
 
-        def save_cast_assignment(session, voices, role, draft_role, mode, selected, draft, reference, transcript, instructions):
+        def save_cast_assignment(
+            session, voices, role, draft_role, mode, selected, draft, reference, transcript, instructions, series=None,
+        ):
             narrator_unchanged = tuple(gr.skip() for _ in narrator_cast_outputs)
             try:
                 if session is None or role is None or role != draft_role:
-                    raise WebVoiceError("Choose a character and wait for its voice settings to load.")
+                    raise WebVoiceError("Choose a role and wait for its voice settings to load.")
                 is_narrator = role == _narrator_role(session)
                 if is_narrator or mode == "saved":
                     if not selected:
@@ -1143,7 +1241,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                     raise WebVoiceError("Choose a voice source before saving the assignment.")
                 if is_narrator:
                     narrator_fields = voice_panel.show(voice)
-                    *selection_updates, _ = voice_panel.refresh(selected, selected)
+                    *selection_updates, _ = voice_panel.refresh(selected, selected, series=series)
                     fields = cast_fields_for(
                         role, RenderVoice(), f"Saved {voice.name} for the narrator.", selected=selected, is_narrator=True,
                     )
@@ -1164,7 +1262,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                     message = f"Saved {voice.name or 'a custom voice'} for {role_name}."
                 fields = cast_fields_for(role, voice, message, mode=mode, selected=selected if mode == "saved" else None)
                 return {**voices, role: voice}, *fields, *narrator_unchanged
-            except (WebVoiceError, WebRenderError) as exc:
+            except (SeriesCastError, WebVoiceError, WebRenderError) as exc:
                 message = str(exc)
             except OSError:
                 message = "Could not open the saved reference."
@@ -1173,8 +1271,168 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         save_cast.click(
             save_cast_assignment,
             [*cast_inputs, cast_draft_role, cast_mode, cast_library_voice, cast_draft,
-             cast_reference, cast_transcript, cast_instructions],
+             cast_reference, cast_transcript, cast_instructions, series_scope],
             [*cast_outputs, *narrator_cast_outputs], **PRIVATE_EVENT,
+        )
+
+        def refresh_series_choices(series):
+            try:
+                choices = voice_scope_choices(list_series())
+            except SeriesCastError as exc:
+                return gr.skip(), voice_status(str(exc))
+            selected = series if series in {value for _, value in choices} else DEFAULT_VOICE_SCOPE
+            return gr.update(choices=choices, value=selected), gr.skip()
+
+        def refresh_continuation_choices(current):
+            try:
+                names = list_continuation_series()
+            except SeriesContinuationError as exc:
+                return gr.skip(), voice_status(str(exc))
+            selected = current if current in names else None
+            if selected is None and len(names) == 1:
+                selected = names[0]
+            return gr.update(choices=names, value=selected), gr.skip()
+
+        continuation_choice_inputs = [continuation_series]
+        continuation_choice_outputs = [continuation_series, continuation_status]
+        continuation_preview_outputs = [
+            continuation_preview, continuation_details, continuation_position, last_spoken, first_unread, continuation_status,
+        ]
+        gr.on(
+            [app.load, continuation_panel.expand], refresh_continuation_choices,
+            continuation_choice_inputs, continuation_choice_outputs, show_progress="hidden", **PRIVATE_EVENT,
+        )
+
+        def show_continuation_preview(series, path, mode):
+            try:
+                if not series:
+                    raise SeriesContinuationError("Choose a series with a recorded book.")
+                if mode != "document":
+                    raise SeriesContinuationError("Select Upload document and choose the original book file.")
+                document = _uploaded_file(path, text_import.document.GRADIO_CACHE, BOOK_DOCUMENT_SUFFIXES)
+                preview = preview_series_continuation(series, document)
+            except (SeriesContinuationError, WebToolsError) as exc:
+                return None, gr.update(visible=False), "", "", "", voice_status(str(exc))
+            minutes, seconds = divmod(int(preview.audio_end), 60)
+            hours, minutes = divmod(minutes, 60)
+            position = f"Recording end at **{hours}:{minutes:02}:{seconds:02}**"
+            return (
+                preview, gr.update(visible=True), position, preview.last_spoken, preview.first_unread, voice_status(),
+            )
+
+        preview_continuation.click(
+            show_continuation_preview, [continuation_series, text_import.document, text_import.source], continuation_preview_outputs,
+            show_progress="minimal", **PRIVATE_EVENT,
+        )
+        gr.on(
+            [continuation_series.input, text_import.document.change, text_import.source.input],
+            lambda: (None, gr.update(visible=False), "", "", "", voice_status()),
+            outputs=continuation_preview_outputs, show_progress="hidden", **PRIVATE_EVENT,
+        )
+
+        continuation_book_outputs = [
+            *imported_book_outputs, text_import.source, *text_import.settings_outputs,
+            project_name, series_scope, *narrator_cast_outputs, *continuation_preview_outputs,
+        ]
+
+        def load_continuation_book(previous, preview, series, path, browser_id, mode, request: gr.Request):
+            session = None
+            try:
+                if mode != "document" or preview is None or not series or name_key(preview.series) != name_key(series):
+                    raise SeriesContinuationError("Preview the book's continuation before opening it.")
+                token = activity_panel.browser_for(request.session_hash)
+                recovery_token = token or browser_id
+                if previous is None and recovery_token and has_draft(recovery_token):
+                    raise SeriesContinuationError("Reload this page to restore your saved session before opening another book.")
+                document = _uploaded_file(path, text_import.document.GRADIO_CACHE, BOOK_DOCUMENT_SUFFIXES)
+                session = open_series_continuation(preview, document)
+                if token:
+                    session = bind_draft_workspace(token, session)
+                scope_choices = voice_scope_choices(list_series())
+                scope_value = next(
+                    (value for name, value in scope_choices if name_key(name) == name_key(series)
+                     and selected_series_name(value) is not None),
+                    DEFAULT_VOICE_SCOPE,
+                )
+                narrator = None
+                if selected_series_name(scope_value) is not None:
+                    narrator = apply_series_cast(series, session, {}).narrator
+                narrator_id = narrator.summary.voice_id if narrator else None
+                *selection, _ = voice_panel.refresh(narrator_id, series=scope_value)
+                narrator_updates = voice_panel.show(narrator.voice if narrator else RenderVoice())
+                message = "Opened the unread text. Analyze the continuation, then apply the series cast."
+                updates = (
+                    *present_import(session, None, str(document), use_new_defaults=True),
+                    "document", *text_import.restore_settings(session), session.book.title,
+                    gr.update(choices=scope_choices, value=scope_value), *narrator_updates, *selection, voice_status(),
+                    None, gr.update(visible=False), "", "", "", voice_status(message),
+                )
+            except (OSError, SeriesCastError, SeriesContinuationError, WebProjectError, WebRenderError,
+                    WebToolsError, WebVoiceError) as exc:
+                close_book_session(session)
+                return *[gr.skip()] * (len(continuation_book_outputs) - 1), voice_status(str(exc))
+            close_book_session(previous)
+            return updates
+
+        opened_continuation = confirm_continuation.click(
+            load_continuation_book,
+            [book, continuation_preview, continuation_series, text_import.document, browser_token, text_import.source],
+            continuation_book_outputs, show_progress="minimal", **PRIVATE_EVENT,
+        )
+
+        app.load(refresh_series_choices, [series_scope], [series_scope, series_status], **PRIVATE_EVENT)
+        series_save_events = series_samples.bind(
+            book, voice_panel, cast_library_voice, event_options=PRIVATE_EVENT, series_scope=series_scope,
+            analysis_inputs=[
+                api_key, llm_model, effort, llm_endpoint, llm_extra_params,
+                use_local_qwen, local_thinking, request_concurrency,
+            ],
+        )
+        for event in series_save_events:
+            event.success(
+                refresh_series_choices, [series_scope], [series_scope, series_status],
+                show_progress="hidden", **PRIVATE_EVENT,
+            )
+            event.success(
+                refresh_continuation_choices, continuation_choice_inputs, continuation_choice_outputs,
+                show_progress="hidden", **PRIVATE_EVENT,
+            )
+        gr.on(
+            [series_scope.change, book.change],
+            lambda series, session: (gr.update(interactive=bool(selected_series_name(series) and session)), voice_status()),
+            [series_scope, book], [apply_series, series_status], show_progress="hidden", **PRIVATE_EVENT,
+        )
+
+        def apply_saved_series_cast(series, session, voices, role, narrator_id, use_character_voices, *fields):
+            skipped = [gr.skip()] * (1 + len(cast_fields) + len(narrator_cast_outputs))
+            if session is None:
+                return gr.skip(), voice_status("Open or import a book before applying series voices."), *skipped
+            series_name = selected_series_name(series)
+            if series_name is None:
+                return gr.skip(), voice_status("Choose a named series to apply its cast."), *skipped
+            try:
+                narrator = voice_panel.snapshot(*fields)
+                result = apply_series_cast(
+                    series_name, session, voices, narrator_has_assignment=bool(narrator_id or narrator != RenderVoice()),
+                )
+                narrator_updates = [gr.skip()] * len(narrator_cast_outputs)
+                if result.narrator is not None:
+                    narrator_id = result.narrator.summary.voice_id
+                    narrator = result.narrator.voice
+                    *selection, _ = voice_panel.refresh(narrator_id, series=series)
+                    narrator_updates = [*voice_panel.show(narrator), *selection, voice_status()]
+                cast_updates = show_cast_voice(
+                    role, result.cast, session, narrator_id, narrator.name, use_character_voices, series,
+                )
+                return result.cast, voice_status(result.message), *cast_updates, *narrator_updates
+            except (OSError, SeriesCastError, WebRenderError, WebVoiceError) as exc:
+                return gr.skip(), voice_status(str(exc)), *skipped
+
+        apply_series.click(
+            apply_saved_series_cast,
+            [series_scope, book, cast, cast_role, voice_panel.selected, character_voices, *voice_panel.inputs],
+            [cast, series_status, cast_editor, *cast_fields, *narrator_cast_outputs],
+            show_progress="minimal", **PRIVATE_EVENT,
         )
         bind_transcription(
             cast_reference, cast_language, cast_transcript, cast_transcription_status, transcribe_cast,
@@ -1232,22 +1490,26 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 gr.update(value="Speaker assignment updated.", visible=True),
             )
 
-        def merge_character_labels(session):
+        def merge_character_labels(session, *, include_aliases=False):
             roster = session.roster if session else None
             if roster is None:
                 return {}
             names = {character.id: character.name.strip() or character.id for character in roster.characters}
             counts = Counter(name.casefold() for name in names.values())
-            return {
-                role: f"{name} ({role})" if counts[name.casefold()] > 1 else name
-                for role, name in names.items()
-            }
+            labels = {}
+            for character in roster.characters:
+                name = names[character.id]
+                label = character_alias_label(name, character.aliases) if include_aliases else name
+                if counts[name.casefold()] > 1:
+                    label = f"{label} ({character.id})"
+                labels[character.id] = label
+            return labels
 
         def reset_merge_preview():
             return None, voice_status(), gr.update(interactive=False)
 
         def refresh_character_merge(session):
-            labels = merge_character_labels(session)
+            labels = merge_character_labels(session, include_aliases=True)
             keep_choices = [(label, role) for role, label in labels.items()]
             remove_choices = [(label, role) for label, role in keep_choices if role != _narrator_role(session)]
             suggestions = [
@@ -1346,7 +1608,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             merge_outputs, show_progress="hidden", **PRIVATE_EVENT,
         )
 
-        for event in (imported_book, opened_project, copied_console, created_from_abr):
+        for event in (imported_book, opened_project, copied_console, created_from_abr, opened_continuation):
             event.then(
                 section_text.refresh, book, section_text.refresh_outputs,
                 show_progress="hidden", **PRIVATE_EVENT,
@@ -1358,7 +1620,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         section_text.bind(
             book, book_changed=lambda session, voices: (*present_book(session, voices), *update_review_sections(session, None)),
             changed_inputs=[cast], changed_outputs=[*book_outputs, review_panel, review_section],
-            event_options=PRIVATE_EVENT, source_epub=imported_epub,
+            event_options=PRIVATE_EVENT, source_document=imported_document,
         )
         review_outputs = [review_lines, review_line, review_speaker, save_speaker, review_status]
         analyzed.then(
@@ -1429,8 +1691,12 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 except Exception:
                     message = "Could not generate the audiobook."
                 else:
-                    message = "Audiobook ready." if cached_result else "Selected lines are ready to review or export."
-                    activity.finish_book(message)
+                    download = (
+                        BookDownload(session.project_dir, ref(session.book), result, cached_result)
+                        if result and cached_result else None
+                    )
+                    message = AUDIOBOOK_READY if download else "Selected lines are ready to review or export."
+                    activity.finish_book(message, download=download)
                     activity.write(message + "\n")
                     yield (
                         gr.update(value=message, visible=True),
@@ -1646,12 +1912,7 @@ def main() -> None:
         mcp_server=False,
         app_kwargs={"routes": [reader_mount()]},
         css=CSS,
-        theme=gr.themes.Soft(
-            primary_hue="indigo",
-            secondary_hue="sky",
-            font=["system-ui", "sans-serif"],
-            font_mono=["ui-monospace", "monospace"],
-        ),
+        theme=studio_theme(),
     )
 
 

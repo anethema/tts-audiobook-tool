@@ -113,8 +113,6 @@ class TestWebTools(unittest.TestCase):
 
     def test_enhances_audiobook_with_console_alignment_and_cached_cpu_stt(self):
         audio = self._write_audio("Narration.flac", np.zeros(16000))
-        text = self.uploads / "Source.txt"
-        text.write_text("The small boat rolled gently.", encoding="utf-8")
         words = [ConcreteWord(index * 0.1, (index + 1) * 0.1, word, 1.0) for index, word in enumerate(
             ("The", "small", "boat", "rolled", "gently."),
         )]
@@ -122,25 +120,32 @@ class TestWebTools(unittest.TestCase):
         model_cache.mkdir()
         for name in ("model.bin", "config.json", "tokenizer.json"):
             (model_cache / name).touch()
-        with patch("faster_whisper.utils.download_model", return_value=str(model_cache)) as local_model:
-            with patch("tts_audiobook_tool.stt.FasterWhisperAdapter") as whisper:
-                whisper.return_value.supported_languages = ["en"]
-                whisper.return_value.transcribe.return_value = ([ConcreteSegment(0, 0.5, "", words)], None)
-                progress = []
-                result = web_tools.enhance_audiobook(
-                    str(audio), str(text), "en", self.output, upload_root=self.uploads,
-                    on_counted_progress=lambda label, fraction: progress.append((label, fraction)),
-                )
-        self.assertEqual(len(progress), 1)
-        self.assertIn("ETA measuring", progress[0][0])
-        self.assertEqual(progress[0][1], 0.0)
-        self.assertTrue(local_model.call_args.kwargs["local_files_only"])
-        self.assertEqual(whisper.call_args.kwargs["device"], "cpu")
-        self.assertEqual(result.path.name, "Narration.abr.m4a")
-        metadata = AppMetadata.load_from_file(str(result.path))
-        self.assertEqual(metadata.type, "conversion")
-        self.assertEqual(metadata.timed_phrases[0].text, "The small boat rolled gently.")
-        self.assertGreater(metadata.timed_phrases[0].time_end, 0)
+        for filename, text, output in (
+            ("Source.txt", "The small boat rolled gently.", "Narration.abr.m4a"),
+            ("Source.html", "<p>The small boat rolled gently.</p>", "Narration.abr.m4b"),
+        ):
+            with self.subTest(filename=filename):
+                source = self.uploads / filename
+                source.write_text(text, encoding="utf-8")
+                with (patch("faster_whisper.utils.download_model", return_value=str(model_cache)) as local_model,
+                      patch("tts_audiobook_tool.stt.FasterWhisperAdapter") as whisper):
+                    whisper.return_value.supported_languages = ["en"]
+                    whisper.return_value.transcribe.return_value = ([ConcreteSegment(0, 0.5, "", words)], None)
+                    progress = []
+                    result = web_tools.enhance_audiobook(
+                        str(audio), str(source), "en", self.output, upload_root=self.uploads,
+                        on_counted_progress=lambda label, fraction: progress.append((label, fraction)),
+                    )
+                self.assertEqual(len(progress), 1)
+                self.assertIn("ETA measuring", progress[0][0])
+                self.assertEqual(progress[0][1], 0.0)
+                self.assertTrue(local_model.call_args.kwargs["local_files_only"])
+                self.assertEqual(whisper.call_args.kwargs["device"], "cpu")
+                self.assertEqual(result.path.name, output)
+                metadata = AppMetadata.load_from_file(str(result.path))
+                self.assertEqual(metadata.type, "conversion")
+                self.assertEqual(metadata.timed_phrases[0].text, "The small boat rolled gently.")
+                self.assertGreater(metadata.timed_phrases[0].time_end, 0)
 
     def test_rejects_external_files_and_renamed_non_audio(self):
         outside = self.root / "private.epub"
@@ -161,7 +166,7 @@ class TestWebTools(unittest.TestCase):
             self.skipTest("Gradio is not installed in this environment.")
         from tts_audiobook_tool.web_tools_panel import build_tools_panel
 
-        source = self.uploads / "Book.epub"
+        source = self.uploads / "Book.md"
         source.touch()
         generated = []
 
@@ -190,7 +195,7 @@ class TestWebTools(unittest.TestCase):
             return done
 
         with patch.dict(os.environ, {"GRADIO_TEMP_DIR": str(self.uploads)}):
-            with patch.object(web_tools, "epub_to_text", side_effect=convert):
+            with patch.object(web_tools, "book_document_to_text", side_effect=convert):
                 done = asyncio.run(exercise())
         cached = Path(done["data"][0]["value"]["path"])
         self.assertTrue(cached.is_relative_to(self.uploads))

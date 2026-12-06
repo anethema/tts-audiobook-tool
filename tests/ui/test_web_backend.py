@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +49,44 @@ class TestWebBackend(unittest.TestCase):
     def setUpClass(cls):
         if getattr(L, "logger", None) is None:
             L.logger = logging.getLogger("test_web_backend")
+
+    def test_cancelling_in_flight_analysis_leaves_the_chunk_unprocessed(self):
+        entered, released, closed, finished, cancel = Event(), Event(), Event(), Event(), Event()
+
+        class PendingSession:
+            def send(self, message, **_kwargs):
+                entered.set()
+                try:
+                    if not released.wait(5):
+                        raise RuntimeError("The test did not release the outstanding reply.")
+                    return json.dumps({"characters": [], "speakers": {"1": "UNKNOWN"}})
+                finally:
+                    finished.set()
+
+            def cancel_active_request(self):
+                closed.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            session = self._book_session(directory)
+            checkpoint = Path(SpeakerAssignFileUtil.attributions_path(directory))
+            logs = []
+            with patch.object(web_backend, "_make_session", return_value=PendingSession()):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    result = pool.submit(
+                        web_backend.analyze_book_dialogue, session, KEY, cancel_event=cancel, on_log=logs.append,
+                    )
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        cancel.set()
+                        with self.assertRaises(web_backend.WebAnalysisCancelled):
+                            result.result(timeout=3)
+                        self.assertTrue(closed.wait(2))
+                        self.assertFalse(checkpoint.exists())
+                    finally:
+                        released.set()
+                    self.assertTrue(finished.wait(3))
+            self.assertFalse(checkpoint.exists())
+            self.assertNotIn("skipped", "".join(logs).casefold())
 
     def test_epub_import_preserves_logical_sections_and_separates_dialogue(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -120,7 +160,7 @@ class TestWebBackend(unittest.TestCase):
                     self.assertEqual(override_payload["model"], "custom-model")
                     roster_prompt = post.call_args_list[0].kwargs["json"]["messages"][0]["content"]
                     attribution_prompt = override_payload["messages"][0]["content"]
-                    for role in web_backend.UNIDENTIFIED_CAST_ROLES:
+                    for role in web_backend.UNIDENTIFIED_SPEAKER_LABELS:
                         self.assertIn(role, attribution_prompt)
                         self.assertNotIn(role, roster_prompt)
                     self.assertNotIn("reasoning_effort", override_payload)
@@ -212,7 +252,7 @@ class TestWebBackend(unittest.TestCase):
     def test_book_cast_problem_accepts_narrator_and_reserved_attribution_answers(self):
         session = self._book_session("unused")
         roster = Roster((RosterCharacter("FIONA", "Fiona", is_narrator=True),))
-        for speaker in ("FIONA", "UNKNOWN", "OTHER:Passerby", "NOT_SPEECH", *web_backend.UNIDENTIFIED_CAST_ROLES):
+        for speaker in ("FIONA", "UNKNOWN", "OTHER:Passerby", "NOT_SPEECH", *web_backend.UNIDENTIFIED_SPEAKER_LABELS):
             with self.subTest(speaker=speaker):
                 attribution = RangeAttribution(
                     0, 2, UtteranceUtil.range_text_hash(session.book, 0, 2), (UtteranceAttribution((1,), speaker),),
