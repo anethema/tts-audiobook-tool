@@ -36,6 +36,7 @@ from tts_audiobook_tool.web_render import (
 )
 from tts_audiobook_tool.web_runpod_client import (
     JOB_TTL_SECONDS, MAX_PARALLEL_SUBMISSIONS, RunpodClient, RunpodError, SubmissionRejected, check_runpod_connection,
+    validate_job_id,
 )
 from tts_audiobook_tool.web_runpod_collect import collect_shard, complete_line
 from tts_audiobook_tool.web_runpod_manifest import (
@@ -55,6 +56,7 @@ _TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "EXPIRED"}
 _BUSY = {"IN_QUEUE", "IN_PROGRESS"}
 _S3_POLL_BATCH = 32
 _S3_POLL_WORKERS = 8
+_CANCEL_WORKERS = 8
 _S3_VOLUME_CACHE_SECONDS = 120
 _s3_volumes = OrderedDict()
 _s3_volumes_lock = Lock()
@@ -348,28 +350,29 @@ def _submit(session, db, plan, client, cancel_event=None, *, on_status=None):
                 raise error
 
 
-def _receipt(client, row):
-    result = client.invoke({"version": 1, "action": "lookup", "token": row["token"], "attempt": row["attempt"]})
+def _receipt(client, row, *, storage=None, cancel_event=None):
+    if storage is not None:
+        return storage.read_receipt(row["token"], row["attempt"], cancel_event=cancel_event)
+    result = client.invoke({"version": 1, "action": "lookup", "token": row["token"], "attempt": row["attempt"]},
+                           cancel_event=cancel_event)
     if result.get("token") != row["token"] or "job_id" not in result:
         raise RunpodError("The Runpod worker returned an invalid submission receipt.")
-    return result["job_id"]
+    return None if result["job_id"] is None else validate_job_id(result["job_id"])
 
 
 def _shard_reply(db, client, row, storage, cancel_event):
     job_id = row["job_id"]
     if job_id:
         return client.status(job_id)
-    if storage is not None:
-        storage.check_access(cancel_event=cancel_event)
-    job_id = _receipt(client, row)
+    job_id = _receipt(client, row, storage=storage, cancel_event=cancel_event)
     if job_id:
         with db:
             db.execute("UPDATE shards SET job_id=?,state='submitted' WHERE token=?", (job_id, row["token"]))
         return client.status(job_id)
     if time.time() - row["submitted"] >= JOB_TTL_SECONDS:
         return {"status": "EXPIRED"}
-    # Lookup itself runs on a paid worker. Once the first lookup misses,
-    # leave further lookups to an explicit reconnect.
+    # A missing receipt can mean the first worker hasn't started yet.
+    # Let the user check the queue before retrying the lookup.
     with db:
         db.execute("UPDATE shards SET state='awaiting' WHERE token=?", (row["token"],))
     return None
@@ -581,20 +584,31 @@ def cancel_runpod_render(session, *, endpoint_id, api_key):
         phase(db, plan, "stopping")
         uncertain = 0
         failures = 0
-        for row in db.execute(
+        staging = db.execute(
             "SELECT part,job_id FROM staging WHERE plan=? AND acknowledged=0", (plan["id"],),
-        ).fetchall():
-            try:
-                _cancel_job(client, row["job_id"])
-                with db:
-                    db.execute("DELETE FROM staging WHERE plan=? AND part=?", (plan["id"], row["part"]))
-            except RunpodError:
-                failures += 1
-        for row in db.execute(
+        ).fetchall()
+        shards = db.execute(
             "SELECT * FROM shards WHERE plan=? AND state IN ('submitted','uncertain','recover','awaiting')", (plan["id"],)
-        ).fetchall():
+        ).fetchall()
+        # Cancel known jobs before a receipt lookup can wait for a worker.
+        with ThreadPoolExecutor(max_workers=_CANCEL_WORKERS) as pool:
+            requests = {pool.submit(_cancel_job, client, row["job_id"]): row["part"] for row in staging}
+            requests.update({pool.submit(_cancel_job, client, row["job_id"]): None for row in shards if row["job_id"]})
+            for request in as_completed(requests):
+                try:
+                    request.result()
+                except RunpodError:
+                    failures += 1
+                else:
+                    part = requests[request]
+                    if part is not None:
+                        with db:
+                            db.execute("DELETE FROM staging WHERE plan=? AND part=?", (plan["id"], part))
+        for row in shards:
+            if row["job_id"]:
+                continue
             try:
-                job_id = row["job_id"] or _receipt(client, row)
+                job_id = _receipt(client, row)
                 if job_id:
                     with db:
                         db.execute("UPDATE shards SET job_id=?,state='submitted' WHERE token=?", (job_id, row["token"]))

@@ -9,10 +9,12 @@ from contextlib import contextmanager
 import gzip
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import socket
+import stat
 import tempfile
 import threading
 from time import monotonic
@@ -246,7 +248,7 @@ def _takes(segments: Path, hashes: dict[str, str]) -> Iterator[tuple[str, Path, 
     if not segments.is_dir():
         return
     for path in segments.iterdir():
-        if path.suffix not in SOUND_SEGMENT_SUFFIXES or not path.is_file():
+        if path.suffix not in SOUND_SEGMENT_SUFFIXES or path.is_symlink() or not path.is_file():
             continue
         take = SoundSegmentUtil.make_from_file_name(path.name)
         if take is not None and hashes.get(str(take.idx)) == take.hash:
@@ -256,7 +258,7 @@ def _takes(segments: Path, hashes: dict[str, str]) -> Iterator[tuple[str, Path, 
 def _timing_matches(path: Path, index: str, manifest: dict[str, Any]) -> bool:
     from tts_audiobook_tool.project_support.segment_transcript_util import SegmentTranscriptUtil
 
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return False
     try:
         timing = SegmentTranscriptUtil.load(path)
@@ -299,7 +301,7 @@ def _artifacts(directory: Path, request: dict[str, Any]) -> dict[str, list[dict[
                 continue
             if not has_complete_audio(path):
                 continue
-            paths = [path, sidecar] if sidecar.is_file() else [path]
+            paths = [path, sidecar] if not sidecar.is_symlink() and sidecar.is_file() else [path]
             files = []
             for file in paths:
                 with file.open("rb") as handle:
@@ -309,6 +311,82 @@ def _artifacts(directory: Path, request: dict[str, Any]) -> dict[str, list[dict[
             break
     _write_bytes(manifest, _json_bytes(artifacts))
     return artifacts
+
+
+def _completed_artifacts(
+    path: Path, segments: Path, request: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Verify a finished attempt's files before acknowledging a replay."""
+    from tts_audiobook_tool.project_support.sound_segment_util import (
+        SOUND_SEGMENT_SUFFIXES, SoundSegmentUtil, get_segment_stt_info_path,
+    )
+    from tts_audiobook_tool.sound.checkpoint_audio import has_complete_audio
+
+    try:
+        artifacts = json.loads(path.read_bytes())
+        if not isinstance(artifacts, dict) or artifacts.keys() != request["indices"].keys():
+            return None
+        for index, files in artifacts.items():
+            if not isinstance(files, list) or not 1 <= len(files) <= 2:
+                return None
+            audio = Path(files[0]["name"])
+            take = SoundSegmentUtil.make_from_file_name(audio.name)
+            if (audio.name != files[0]["name"] or audio.suffix not in SOUND_SEGMENT_SUFFIXES or take is None or
+                    str(take.idx) != index or take.hash != request["indices"][index]):
+                return None
+            sidecar = get_segment_stt_info_path(segments / audio)
+            if len(files) == 2 and files[1]["name"] != sidecar.name:
+                return None
+            for artifact in files:
+                name = artifact["name"]
+                if not isinstance(name, str) or name in {"", ".", ".."} or Path(name).name != name:
+                    return None
+                artifact_path = segments / name
+                if not stat.S_ISREG(artifact_path.lstat().st_mode):
+                    return None
+                with artifact_path.open("rb") as source:
+                    if (os.fstat(source.fileno()).st_size != artifact["size"] or
+                            hashlib.file_digest(source, "sha256").hexdigest() != artifact["sha256"]):
+                        return None
+            if request.get("timing_language") and (len(files) != 2 or not _timing_matches(sidecar, index, request)):
+                return None
+            if not has_complete_audio(segments / audio):
+                return None
+        return artifacts
+    except (OSError, ValueError, RecursionError, TypeError, KeyError):
+        return None
+
+
+@contextmanager
+def _publish_partial_on_error(directory: Path, request: dict[str, Any]) -> Iterator[None]:
+    try:
+        yield
+    except Exception:
+        # Let S3 clients recover durable takes after a controlled failure.
+        # A killed worker can still require the existing collect fallback.
+        try:
+            _artifacts(directory, request)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Could not publish partial render artifacts (%s).", type(error).__name__)
+        raise
+
+
+def _render_result(token, indices, segments, artifacts, started, *, gpu=None, speech_speed=None):
+    from tts_audiobook_tool.sound.audio_meta_util import AudioMetaUtil
+
+    audio_seconds = sum(AudioMetaUtil.get_audio_duration(str(segments / files[0]["name"])) or 0.0
+                        for files in artifacts.values())
+    return {
+        "token": token,
+        "completed": indices,
+        "benchmark": {
+            "worker_id": os.environ.get("RUNPOD_POD_ID") or socket.gethostname(),
+            "gpu_type": gpu,
+            "worker_seconds": round(monotonic() - started, 3),
+            "audio_seconds": round(audio_seconds, 3),
+            "synthesis_speed_multiplier": speech_speed,
+        },
+    }
 
 
 def _receipt(directory: Path, request: dict[str, Any]) -> Path:
@@ -344,7 +422,6 @@ def _render_locked(
     from tts_audiobook_tool.constants import PROJECT_SOUND_SEGMENTS_SUBDIR
     from tts_audiobook_tool.generation_events import BookRenderTelemetry
     from tts_audiobook_tool.project_support.sound_segment_util import SoundSegmentUtil
-    from tts_audiobook_tool.sound.audio_meta_util import AudioMetaUtil
     from tts_audiobook_tool.text_ops.language_util import is_validation_supported
     from tts_audiobook_tool.web_render import (
         _check_cancelled, _detect_model, _render_book_checkpoint, _render_job, _validated_model_options,
@@ -403,7 +480,13 @@ def _render_locked(
             raise WorkerInputError("This render token already belongs to different inputs or lines.")
     else:
         _write_bytes(record, _json_bytes(manifest))
-    (directory / "artifacts.json").unlink(missing_ok=True)
+
+    segments = directory / PROJECT_SOUND_SEGMENTS_SUBDIR
+    artifact_manifest = directory / "artifacts.json"
+    cached = _completed_artifacts(artifact_manifest, segments, manifest)
+    if cached is not None:
+        return _render_result(token, indices, segments, cached, started)
+    artifact_manifest.unlink(missing_ok=True)
 
     speech_speed = None
 
@@ -411,11 +494,13 @@ def _render_locked(
         nonlocal speech_speed
         speech_speed = update.speed_multiplier
 
-    segments = directory / PROJECT_SOUND_SEGMENTS_SUBDIR
     segments.mkdir(exist_ok=True)
-    if validate_audio:
-        _move_takes_missing_timing(directory, segments, manifest)
-    with tempfile.TemporaryDirectory(prefix="audiobook-runpod-") as temporary:
+    with (
+        _publish_partial_on_error(directory, manifest),
+        tempfile.TemporaryDirectory(prefix="audiobook-runpod-") as temporary,
+    ):
+        if validate_audio:
+            _move_takes_missing_timing(directory, segments, manifest)
         workspace = Path(temporary)
         # Each shard needs the full native book and prepared cast while rendering.
         # Only its checkpoint audio and timing are kept on the shared volume.
@@ -451,19 +536,7 @@ def _render_locked(
     artifacts = _artifacts(directory, manifest)
     if len(artifacts) != len(indices):
         raise WorkerInputError("The worker did not produce all requested audio checkpoints and timing files.")
-    audio_seconds = sum(AudioMetaUtil.get_audio_duration(str(segments / files[0]["name"])) or 0.0
-                        for files in artifacts.values())
-    return {
-        "token": token,
-        "completed": [index for index in indices if str(index) in artifacts],
-        "benchmark": {
-            "worker_id": os.environ.get("RUNPOD_POD_ID") or socket.gethostname(),
-            "gpu_type": gpu,
-            "worker_seconds": round(monotonic() - started, 3),
-            "audio_seconds": round(audio_seconds, 3),
-            "synthesis_speed_multiplier": speech_speed,
-        },
-    }
+    return _render_result(token, indices, segments, artifacts, started, gpu=gpu, speech_speed=speech_speed)
 
 
 def _collect(request: dict[str, Any], root: Path, token: str) -> dict[str, Any]:

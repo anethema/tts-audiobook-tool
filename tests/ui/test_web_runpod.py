@@ -177,6 +177,12 @@ def direct_storage(monkeypatch):
             calls.append("manifest")
             return json.dumps(runpod_worker._artifacts(shard, request)).encode()
 
+        def read_receipt(self, token, attempt, *, cancel_event=None):
+            calls.append("receipt")
+            directory = runpod_worker._volume() / "renders" / token
+            path = directory / f"receipt-{attempt}.json"
+            return json.loads(path.read_bytes()) if path.is_file() else None
+
         def download_artifacts(self, token, entries, folder, *, cancel_event=None):
             segments = runpod_worker._volume() / "renders" / token / "segments"
             calls.append("download")
@@ -199,6 +205,21 @@ def test_successful_saved_render_collects_from_s3_without_launching_storage_jobs
     assert output is None and "2/2" in status
     assert fake.calls == ["stage"]
     assert calls == ["discover", "head", "close", "manifest", "download", "close"]
+
+
+def test_s3_recovers_lost_submission_without_a_receipt_worker(queue, direct_storage):
+    session, fake = queue
+    _, calls = direct_storage
+    fake.lose_reply = True
+    with pytest.raises(RunpodError, match="interrupted"):
+        web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
+
+    assert "2/2" in web_runpod.refresh_runpod_render(session, **AUTH)[0]
+    assert len(fake.submissions) == 1
+    assert fake.calls == ["stage"]
+    assert calls.count("receipt") == 1
+    with manifest(session) as db:
+        assert db.execute("SELECT state,job_id FROM shards").fetchone()[:] == ("collected", "job-1")
 
 
 def test_invalid_s3_credentials_prevent_worker_submission(queue, direct_storage, monkeypatch):
@@ -474,10 +495,10 @@ def test_unknown_queued_submission_waits_for_explicit_reconnect(queue, monkeypat
         web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
     invoke = fake.invoke
 
-    def no_receipt(payload):
+    def no_receipt(payload, **options):
         if payload["action"] == "lookup":
             return {"token": payload["token"], "job_id": None}
-        return invoke(payload)
+        return invoke(payload, **options)
 
     monkeypatch.setattr(fake, "invoke", no_receipt)
     with pytest.raises(RunpodError, match="awaiting receipt"):
@@ -487,6 +508,37 @@ def test_unknown_queued_submission_waits_for_explicit_reconnect(queue, monkeypat
     web_runpod.resume_runpod_render(session, **AUTH)
     assert "2/2" in web_runpod.refresh_runpod_render(session, **AUTH)[0]
     assert len(fake.submissions) == 1
+
+
+def test_cancel_sends_known_requests_before_worker_receipt_lookup(queue, monkeypatch):
+    session, fake = queue
+    fake.lose_reply = True
+    with pytest.raises(RunpodError, match="interrupted"):
+        web_runpod.start_runpod_render(session, CAST, auto_concat=False, **AUTH)
+    with manifest(session, write=True) as db, db:
+        plan = web_runpod.latest(db)
+        db.executemany(
+            "INSERT INTO shards(plan,token,lines,state,job_id) VALUES(?,?,?,'submitted',?)",
+            [(plan["id"], "a" * 32, "[0]", "job-2"), (plan["id"], "b" * 32, "[1]", "job-3")],
+        )
+
+    concurrent = threading.Barrier(2)
+    cancelled = []
+    invoke = fake.invoke
+
+    def cancel(job_id):
+        if job_id in {"job-2", "job-3"}:
+            concurrent.wait(timeout=5)
+        cancelled.append(job_id)
+
+    def find_receipt(payload, **options):
+        assert set(cancelled) == {"job-2", "job-3"}
+        return invoke(payload, **options)
+
+    monkeypatch.setattr(fake, "cancel", cancel)
+    monkeypatch.setattr(fake, "invoke", find_receipt)
+    assert "stopped" in web_runpod.cancel_runpod_render(session, **AUTH)
+    assert cancelled[-1] == "job-1"
 
 
 def test_edited_revision_can_cancel_but_cannot_claim_an_earlier_render(queue):

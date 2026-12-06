@@ -17,18 +17,30 @@ from tts_audiobook_tool import runpod_bootstrap, runpod_deployment
 from tts_audiobook_tool.runpod_deployment import worker_template
 
 
-def test_local_runtime_release_stays_upgradeable_after_source_pin_changes(monkeypatch):
+@pytest.mark.parametrize("source_commit,source_hash,release", [
+    pytest.param(
+        "11cf75e1f121f87f1b9a408c50fe92dda3913812",
+        "fcf5a08ea3183418a84eb5a520b314dd32f222fce348758ecb6e871cbd823ad0",
+        "c890412a056374383523f39c31897080a2374d90ecadd2a4732268016c3dcfb6",
+        id="local-runtime",
+    ),
+    pytest.param(
+        "9ad84b128135e5a664c6b809a87bc3ac7daf0d4d",
+        "1a6accd3a2b884ff034fccd80def8e59ce822f9ac7a001af7595c24674f3cda0",
+        "dfdc591901748ad3012d1327955798b72af0a70b3ec840b9497a3ba57fcc0ff7",
+        id="aac-checkpoints",
+    ),
+])
+def test_worker_release_stays_upgradeable_after_source_pin_changes(monkeypatch, source_commit, source_hash, release):
     monkeypatch.setattr(runpod_deployment, "_worker_command", runpod_deployment._worker_command.__wrapped__)
     with monkeypatch.context() as deployed:
-        deployed.setattr(runpod_deployment, "_SOURCE_COMMIT", "11cf75e1f121f87f1b9a408c50fe92dda3913812")
-        deployed.setattr(
-            runpod_deployment, "_SOURCE_HASH", "fcf5a08ea3183418a84eb5a520b314dd32f222fce348758ecb6e871cbd823ad0",
-        )
+        deployed.setattr(runpod_deployment, "_SOURCE_COMMIT", source_commit)
+        deployed.setattr(runpod_deployment, "_SOURCE_HASH", source_hash)
         endpoint = worker_template("Audiobook")
         assert runpod_deployment.matches_worker_release(endpoint)
         assert not runpod_deployment.matches_legacy_worker_release(endpoint)
 
-    assert endpoint["cmd"][-1] == "c890412a056374383523f39c31897080a2374d90ecadd2a4732268016c3dcfb6"
+    assert endpoint["cmd"][-1] == release
     monkeypatch.setattr(runpod_deployment, "_SOURCE_COMMIT", "1" * 40)
     monkeypatch.setattr(runpod_deployment, "_SOURCE_HASH", "2" * 64)
     assert not runpod_deployment.matches_worker_release(endpoint)

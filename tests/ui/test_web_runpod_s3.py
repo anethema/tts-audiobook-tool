@@ -150,6 +150,22 @@ def test_bounds_manifest_body_when_content_length_is_missing(render, monkeypatch
     assert body.closed
 
 
+def test_reads_only_the_requested_attempt_receipt(render):
+    attempt = "b" * 32
+    path = render.manifest_path.with_name(f"receipt-{attempt}.json")
+    path.with_name("receipt.json").write_text('"legacy-job"', encoding="utf-8")
+    assert render.storage.read_receipt(TOKEN, None) == "legacy-job"
+    assert render.storage.read_receipt(TOKEN, attempt) is None
+    path.write_text('"render-job-1"', encoding="utf-8")
+    assert render.storage.read_receipt(TOKEN, attempt) == "render-job-1"
+    path.write_text('"../../unrelated"', encoding="utf-8")
+    with pytest.raises(RunpodError, match="invalid submission receipt"):
+        render.storage.read_receipt(TOKEN, attempt)
+    with pytest.raises(RunpodError, match="invalid"):
+        render.storage.read_receipt(TOKEN, "../receipt.json")
+    assert render.gets == [f"{PREFIX}/receipt.json"] + [f"{PREFIX}/receipt-{attempt}.json"] * 3
+
+
 @pytest.mark.parametrize("bad_data", ["unsafe-file-name", "wrong-checksum", "wrong-timing"])
 def test_rejects_bad_artifacts_before_publishing_any_take(render, bad_data):
     if bad_data == "unsafe-file-name":

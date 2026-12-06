@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 import hashlib
 from io import BytesIO
+import json
 from pathlib import PureWindowsPath
 import re
 from threading import Event
@@ -12,7 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from tts_audiobook_tool.constants import PROJECT_SOUND_SEGMENTS_SUBDIR
-from tts_audiobook_tool.web_runpod_client import RunpodError
+from tts_audiobook_tool.web_runpod_client import RunpodError, validate_job_id
 
 
 RUNPOD_S3_REGIONS = (
@@ -21,6 +22,7 @@ RUNPOD_S3_REGIONS = (
 )
 MAX_ARTIFACT_BYTES = 128 * 1024**2
 _MAX_MANIFEST_BYTES = 1024**2
+_MAX_RECEIPT_BYTES = 256
 _DOWNLOAD_WORKERS = 16
 _CHUNK_BYTES = 256 * 1024
 _ATTEMPTS = 3
@@ -158,14 +160,28 @@ class RunpodS3Storage:
 
         self._retry(copy, check_cancelled, object_request=True)
 
-    def read_manifest(self, token, *, cancel_event=None):
-        key = f"{_prefix(token)}/artifacts.json"
+    def _read_document(self, key, limit, cancel_event):
         with BytesIO() as output:
             try:
-                self._copy_object(key, output, _MAX_MANIFEST_BYTES, lambda: check_collection_cancelled(cancel_event))
+                self._copy_object(key, output, limit, lambda: check_collection_cancelled(cancel_event))
             except _MissingObject:
                 return None
             return output.getvalue()
+
+    def read_manifest(self, token, *, cancel_event=None):
+        return self._read_document(f"{_prefix(token)}/artifacts.json", _MAX_MANIFEST_BYTES, cancel_event)
+
+    def read_receipt(self, token, attempt, *, cancel_event=None):
+        if attempt is not None and (not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)):
+            raise RunpodError("The saved Runpod attempt ID is invalid.")
+        name = "receipt.json" if attempt is None else f"receipt-{attempt}.json"
+        data = self._read_document(f"{_prefix(token)}/{name}", _MAX_RECEIPT_BYTES, cancel_event)
+        if data is None:
+            return None
+        try:
+            return validate_job_id(json.loads(data))
+        except (ValueError, RecursionError):
+            raise RunpodError("Runpod S3 returned an invalid submission receipt.") from None
 
     def download_artifacts(self, token, entries, folder, *, cancel_event=None):
         prefix = f"{_prefix(token)}/{PROJECT_SOUND_SEGMENTS_SUBDIR}"

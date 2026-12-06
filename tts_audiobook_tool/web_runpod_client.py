@@ -28,7 +28,7 @@ def validate_endpoint_id(value: str) -> str:
     return value.strip()
 
 
-def _job_id(value: object) -> str:
+def validate_job_id(value: object) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,159}", value):
         raise RunpodError("Runpod returned an invalid job ID.")
     return value
@@ -81,13 +81,13 @@ class RunpodClient:
         result = self._request("POST", "run", body={
             "input": payload, "policy": {"ttl": JOB_TTL_SECONDS * 1000, "executionTimeout": 2 * 3600 * 1000},
         })
-        return _job_id(result.get("id"))
+        return validate_job_id(result.get("id"))
 
     def status(self, job_id: str, *, timeout=30):
-        return self._request("GET", f"status/{_job_id(job_id)}", timeout=timeout, allow_missing=True)
+        return self._request("GET", f"status/{validate_job_id(job_id)}", timeout=timeout, allow_missing=True)
 
     def cancel(self, job_id: str):
-        self._request("POST", f"cancel/{_job_id(job_id)}", allow_missing=True)
+        self._request("POST", f"cancel/{validate_job_id(job_id)}", allow_missing=True)
 
     def invoke(self, payload: dict, *, cancel_event=None, on_status=None,
                stage_job_id=None, on_stage_job=None) -> dict:
@@ -111,12 +111,12 @@ class RunpodClient:
                 raise RunpodError("Generation stopped.")
             result = self._request("POST", operation, body={"input": payload}, timeout=timeout)
             if staging and result.get("id") is not None:
-                stage_job_id = _job_id(result["id"])
+                stage_job_id = validate_job_id(result["id"])
                 if on_stage_job:
                     on_stage_job(stage_job_id)
         deadline = start + _STAGE_WAIT_SECONDS if staging else time.monotonic() + 300
         if result.get("status") in _BUSY:
-            job_id = stage_job_id if stage_job_id is not None else _job_id(result.get("id"))
+            job_id = stage_job_id if stage_job_id is not None else validate_job_id(result.get("id"))
             if staging and on_status is not None:
                 on_status("Waiting for a Runpod worker to prepare the book. A cold start can take several minutes.")
             try:

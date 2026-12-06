@@ -25,6 +25,9 @@ _LEGACY_SOURCE_HASH = "fcf5a08ea3183418a84eb5a520b314dd32f222fce348758ecb6e871cb
 _LEGACY_NATIVE_RELEASE = "a9f883a9de726fcb9287ee4c115bf67ad867aea370e5516f02f97cf14f0018c6"
 _LEGACY_SHARED_INSTALL_RELEASE = "9e4b4c30589a56da6f35ab27b1449462c31d1f381880edd31fe2ef7fc080014e"
 _LEGACY_LOCAL_RUNTIME_RELEASE = "c890412a056374383523f39c31897080a2374d90ecadd2a4732268016c3dcfb6"
+_LEGACY_AAC_SOURCE_COMMIT = "9ad84b128135e5a664c6b809a87bc3ac7daf0d4d"
+_LEGACY_AAC_SOURCE_HASH = "1a6accd3a2b884ff034fccd80def8e59ce822f9ac7a001af7595c24674f3cda0"
+_LEGACY_AAC_RELEASE = "dfdc591901748ad3012d1327955798b72af0a70b3ec840b9497a3ba57fcc0ff7"
 _MAX_LEGACY_BOOTSTRAP_BYTES = 16384
 
 
@@ -93,9 +96,15 @@ def matches_legacy_worker_release(endpoint: dict[str, Any]) -> bool:
     if entrypoint != list(_ENTRYPOINT) or len(cmd) != 4 or not all(isinstance(arg, str) for arg in cmd):
         return False
     encoded, commit, source_hash, release = cmd
-    if (commit != _LEGACY_SOURCE_COMMIT or source_hash != _LEGACY_SOURCE_HASH
+    legacy_pin = (_LEGACY_SOURCE_COMMIT, _LEGACY_SOURCE_HASH)
+    pins_by_release = {
+        _LEGACY_NATIVE_RELEASE: legacy_pin,
+        _LEGACY_SHARED_INSTALL_RELEASE: legacy_pin,
+        _LEGACY_LOCAL_RUNTIME_RELEASE: legacy_pin,
+        _LEGACY_AAC_RELEASE: (_LEGACY_AAC_SOURCE_COMMIT, _LEGACY_AAC_SOURCE_HASH),
+    }
+    if (pins_by_release.get(release) != (commit, source_hash)
             or release != env.get("AUDIOBOOK_WORKER_RELEASE")
-            or release not in (_LEGACY_NATIVE_RELEASE, _LEGACY_SHARED_INSTALL_RELEASE, _LEGACY_LOCAL_RUNTIME_RELEASE)
             or release == _worker_command()[-1]
             or len(encoded) > 2 * _MAX_LEGACY_BOOTSTRAP_BYTES):
         return False

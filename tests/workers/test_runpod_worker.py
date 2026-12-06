@@ -156,6 +156,8 @@ def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, l
     first_attempt, second_attempt = "c" * 32, "d" * 32
     with pytest.raises(web_render.WebRenderError, match="Interrupted"):
         render_request("first-job", first_attempt)
+    artifact_manifest = runpod_worker._volume() / "renders" / token / "artifacts.json"
+    assert set(json.loads(artifact_manifest.read_bytes())) == {"0"}
     assert submit("lookup", token=token, attempt=first_attempt)["job_id"] == "first-job"
     assert submit("lookup", token=token, attempt=second_attempt)["job_id"] is None
     assert collect([0, 1])["missing"] == [1]
@@ -173,6 +175,28 @@ def test_worker_resume_collects_original_audio_and_timing(submit, monkeypatch, l
     assert generated[1].suffix == ".m4a"
     quarantined = generated[0].parent.parent.glob("incomplete/*/*")
     assert any(path.name == generated[1].name for path in quarantined)
+
+    def unexpected_setup(*_):
+        pytest.fail("A completed replay should not initialize CUDA.")
+
+    before = artifact_manifest.stat()
+    monkeypatch.setattr(runpod_worker, "_require_cuda", unexpected_setup)
+    third_attempt = "e" * 32
+    assert render_request("replayed-job", third_attempt)["completed"] == [0, 1]
+    assert artifact_manifest.stat().st_mtime_ns == before.st_mtime_ns
+    assert submit("lookup", token=token, attempt=third_attempt)["job_id"] == "replayed-job"
+
+    malformed = json.loads(artifact_manifest.read_bytes())
+    malformed["1"].pop()
+    artifact_manifest.write_text(json.dumps(malformed), encoding="utf-8")
+
+    def repair_artifacts(*_):
+        assert not artifact_manifest.exists()
+        return "Test GPU"
+
+    monkeypatch.setattr(runpod_worker, "_require_cuda", repair_artifacts)
+    assert render_request("repaired-job", "f" * 32)["benchmark"]["gpu_type"] == "Test GPU"
+    assert len(json.loads(artifact_manifest.read_bytes())["1"]) == 2
 
     for indices, limit in (([0], 256), ([0, 1], 701)):
         data = bytearray()
@@ -232,6 +256,10 @@ def test_native_renderer_reuses_durable_takes_without_persisting_the_project(sub
     assert len(workspaces) == 1 and not workspaces[0].exists()
     assert submit("render", **request)["completed"] == [0]
     assert len(workspaces) == 1
+    segments = runpod_worker._volume() / "renders" / request["token"] / PROJECT_SOUND_SEGMENTS_SUBDIR
+    next(segments.glob("*.m4a")).unlink()
+    assert submit("render", **request)["completed"] == [0]
+    assert len(workspaces) == 2
     result = submit("collect", token=request["token"], indices=[0])
     assert result["files"][0]["name"].endswith(".m4a")
     with av.open(BytesIO(base64.b64decode(result["data"]))) as container:
