@@ -12,8 +12,8 @@ import zlib
 
 # Runpod's Ubuntu 24.04 / Python 3.12 / PyTorch 2.8.0 / CUDA 12.8 amd64 image.
 _IMAGE = "runpod/pytorch@sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851"
-_SOURCE_COMMIT = "9ad84b128135e5a664c6b809a87bc3ac7daf0d4d"
-_SOURCE_HASH = "1a6accd3a2b884ff034fccd80def8e59ce822f9ac7a001af7595c24674f3cda0"
+_SOURCE_COMMIT = "8ec29136ff80e49df2016911de1563307d62634d"
+_SOURCE_HASH = "9e9d70bafbde19a26e0084954d6109d8be7066a5a2b181e0a129ac2d77771739"
 _ENTRYPOINT = (
     "/usr/bin/python3.12", "-I", "-u", "-c",
     "import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))",
