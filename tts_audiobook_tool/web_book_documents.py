@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from posixpath import normpath
 import re
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
@@ -34,13 +35,17 @@ _FORMATS = {
     ".html": "html", ".htm": "html", ".xhtml": "html", ".docx": "docx",
 }
 BOOK_DOCUMENT_SUFFIXES = tuple(_FORMATS)
+MAX_BOOK_TEXT_LENGTH = 16 * 1024 * 1024
+_MAX_DOCUMENT_SIZE = 32 * 1024 * 1024
+_MAX_ARCHIVE_SIZE = 128 * 1024 * 1024
+_MAX_ARCHIVE_ENTRIES = 10_000
+_MAX_EPUB_EXPANDED_SIZE = 256 * 1024 * 1024
 _SKIP_HTML = "script, style, template, link, meta, base, nav, footer, [hidden], [aria-hidden=true]"
 _HEADING_TAGS = tuple(f"h{level}" for level in range(1, 7))
 _HTML_HIDDEN = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important)?\s*(?:;|$)", re.I)
 _FRONT_MATTER_FIELD = re.compile(r"^[A-Za-z_][\w-]*:\s*")
 _WORD_NAMESPACES = ("http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main")
 _WORD_OUTLINE_LEVELS = frozenset("012345678")
-_WORD_XML_LIMIT = 32 * 1024 * 1024
 
 
 class BookDocumentError(ValueError):
@@ -161,7 +166,7 @@ def _word_xml(archive: ZipFile, name: str, *, optional: bool = False) -> ET.Elem
         if optional:
             return None
         raise BookDocumentError("The Word document is missing its main document text.") from None
-    if info.file_size > _WORD_XML_LIMIT:
+    if info.file_size > _MAX_DOCUMENT_SIZE:
         raise BookDocumentError("The Word document contains an oversized XML part.")
     with archive.open(info) as opened:
         return ET.parse(opened, parser=ET.XMLParser(target=_WordXmlTree())).getroot()
@@ -251,6 +256,8 @@ def _word_paragraph(paragraph: ET.Element, ns: str, styles: dict[str, ET.Element
 
 def _word_html(path: Path) -> tuple[str, str]:
     with ZipFile(path) as archive:
+        if len(archive.infolist()) > _MAX_ARCHIVE_ENTRIES:
+            raise BookDocumentError("The Word document contains too many archive entries.")
         document = _word_xml(archive, "word/document.xml")
         style_root = _word_xml(archive, "word/styles.xml", optional=True)
         core = _word_xml(archive, "docProps/core.xml", optional=True)
@@ -265,13 +272,60 @@ def _word_html(path: Path) -> tuple[str, str]:
     return html, title.strip()
 
 
+def _epub_chapters(source: Path) -> EpubChapterExtraction:
+    from ebooklib.epub import EpubException, EpubReader
+
+    class BoundedReader(EpubReader):
+        expanded_size = 0
+        reads = 0
+
+        def read_file(self, name):
+            # EbookLib reads every manifest resource. Charge repeat references
+            # each time, before decompression and allocation of the resource.
+            if self.reads == 0:
+                if not isinstance(self.zf, ZipFile) or len(self.zf.infolist()) > _MAX_ARCHIVE_ENTRIES:
+                    raise BookDocumentError("The EPUB contains too many archive entries.")
+            self.reads += 1
+            if self.reads > _MAX_ARCHIVE_ENTRIES:
+                raise BookDocumentError("The EPUB references too many archive entries.")
+            info = self.zf.getinfo(normpath(name))
+            self.expanded_size += info.file_size
+            if info.file_size > _MAX_DOCUMENT_SIZE or self.expanded_size > _MAX_EPUB_EXPANDED_SIZE:
+                raise BookDocumentError("The expanded EPUB is too large to import.")
+            return self.zf.read(info)
+
+    reader = BoundedReader(str(source), options={"ignore_ncx": True})
+    try:
+        book = reader.load()
+        reader.process()
+        text_size = 0
+        if len(book.spine) > _MAX_ARCHIVE_ENTRIES:
+            raise BookDocumentError("The EPUB contains too many reading-order entries.")
+        items = EpubExtractor.index_manifest_items(book)
+        for item_id, _ in book.spine:
+            item = items.get(item_id)
+            if item is not None:
+                text_size += len(item.content)
+                if text_size > _MAX_DOCUMENT_SIZE:
+                    raise BookDocumentError("The EPUB reading text is too large to import.")
+    except (EpubException, AttributeError, KeyError, SyntaxError) as error:
+        raise BookDocumentError("Could not read the EPUB. Check that it opens in its usual reader.") from error
+    finally:
+        if isinstance(getattr(reader, "zf", None), ZipFile):
+            reader.zf.close()
+    return EpubExtractor.extract_import_chapters(str(source), epub_book=book)
+
+
 def read_book_document(path: str | Path | None, *, upload_root: str | Path | None = None) -> BookDocument:
     """Load readable chapter text and display styles without fetching linked resources."""
     source = _document_path(path, upload_root)
     format_name = book_document_format(source)
     try:
+        size_limit = _MAX_ARCHIVE_SIZE if format_name in {"epub", "docx"} else _MAX_DOCUMENT_SIZE
+        if source.stat().st_size > size_limit:
+            raise BookDocumentError("The book document is too large to import.")
         if format_name == "epub":
-            extraction = EpubExtractor.extract_import_chapters(str(source))
+            extraction = _epub_chapters(source)
             document = BookDocument(format_name, extraction.book_title.strip() or source.stem,
                                     tuple(extraction.chapters), tuple(extraction.significant_warnings))
         elif format_name == "txt":
@@ -292,6 +346,8 @@ def read_book_document(path: str | Path | None, *, upload_root: str | Path | Non
         raise BookDocumentError("Could not read the text file. Save it as UTF-8 and try again.") from error
     except (OSError, BadZipFile, ET.ParseError, RuntimeError, TypeError, ValueError) as error:
         raise BookDocumentError("Could not read the book document. Check that it opens in its usual reader.") from error
+    if sum(len(chapter.text) for chapter in document.chapters) > MAX_BOOK_TEXT_LENGTH:
+        raise BookDocumentError("The book text is too large to import.")
     if not any(chapter.text.strip() for chapter in document.chapters):
         raise BookDocumentError("The book document contains no readable text.")
     return document

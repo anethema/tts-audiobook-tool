@@ -9,7 +9,7 @@ import re
 import stat
 import subprocess
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from tts_audiobook_tool.constants import APP_NAME
 
@@ -46,28 +46,40 @@ def _is_loopback(hostname: str) -> bool:
         return False
 
 
-def _endpoint_digest(endpoint: str, key: str, namespace: str) -> bytes:
+def validate_api_endpoint(endpoint: str, *, key: str = "", saving_key: bool = False) -> str:
+    """Validate the same URL boundary for saved and one-off credentials."""
     invalid_endpoint = "Enter a full HTTP or HTTPS chat completions URL without credentials or a fragment."
     if not isinstance(endpoint, str):
         raise StoredApiKeyError(invalid_endpoint)
     endpoint = endpoint.strip()
-    if key and key in endpoint:
-        raise StoredApiKeyError("Remove the API key from the endpoint URL before saving.")
-    if "#" in endpoint or "\\" in endpoint or any(
+    if len(endpoint) > 8192 or "#" in endpoint or "\\" in endpoint or any(
         char.isspace() or ord(char) < 32 or ord(char) == 127 for char in endpoint
     ):
         raise StoredApiKeyError(invalid_endpoint)
+    if key and key in unquote(endpoint):
+        raise StoredApiKeyError("Remove the API key from the endpoint URL.")
     try:
         address = urlsplit(endpoint)
         hostname = address.hostname
-        if (address.scheme not in {"http", "https"} or not hostname or address.username is not None
-                or address.port == 0):
+        if (address.scheme not in {"http", "https"} or not hostname or "%" in hostname
+                or address.username is not None or address.netloc.endswith(":") or address.port == 0):
             raise ValueError
-        raw_endpoint = endpoint.encode("utf-8")
+        if address.netloc.startswith("["):
+            port_suffix = address.netloc.partition("]")[2]
+            if port_suffix and not port_suffix.startswith(":"):
+                raise ValueError
     except ValueError:
         raise StoredApiKeyError(invalid_endpoint) from None
-    if address.scheme == "http" and not _is_loopback(hostname):
-        raise StoredApiKeyError("Use HTTPS to save an API key for a non-loopback endpoint.")
+    if address.scheme == "http" and not _is_loopback(hostname) and (key or saving_key or hostname == "api.openai.com"):
+        raise StoredApiKeyError("Use HTTPS for an API key on a non-loopback endpoint.")
+    return endpoint
+
+
+def _endpoint_digest(endpoint: str, key: str, namespace: str) -> bytes:
+    try:
+        raw_endpoint = validate_api_endpoint(endpoint, key=key, saving_key=True).encode("utf-8")
+    except UnicodeError:
+        raise StoredApiKeyError("Enter a valid chat completions URL.") from None
     if namespace:
         raw_endpoint = namespace.encode("ascii") + b"\0" + raw_endpoint
     return sha256(raw_endpoint).digest()

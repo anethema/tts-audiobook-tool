@@ -89,6 +89,10 @@ def import_book_text(
     if source != "manual":
         raise WebBackendError("Choose a text source.")
 
+    from tts_audiobook_tool.web_book_documents import MAX_BOOK_TEXT_LENGTH
+
+    if len(pasted_text or "") > MAX_BOOK_TEXT_LENGTH:
+        raise WebBackendError("The pasted book text is too large to import.")
     groups = _segment_text(pasted_text or "", settings)
     if not groups:
         raise WebBackendError("The source contains no readable text.")

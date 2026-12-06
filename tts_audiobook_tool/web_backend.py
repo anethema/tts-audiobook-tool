@@ -22,6 +22,7 @@ import requests
 from tts_audiobook_tool import web_analysis_recovery as recovery
 from tts_audiobook_tool.web_analysis_queue import ChunkAnalysisRequest, run_analysis_requests
 from tts_audiobook_tool.web_analysis_rate_limit import RequestRateLimiter, retry_after_seconds
+from tts_audiobook_tool.web_api_keys import StoredApiKeyError, validate_api_endpoint
 from tts_audiobook_tool.app_types import Book
 from tts_audiobook_tool.app_types.delivery_cue import DeliveryCue
 from tts_audiobook_tool.app_support.JsonSaveUtil import JsonArtifactType, JsonSaveUtil
@@ -81,6 +82,7 @@ that is not spoken dialogue.
 _REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "function_call")
 MAX_ANALYSIS_REQUESTS = 20
+MAX_LLM_SETTINGS_LENGTH = 64 * 1024
 _ANALYSIS_REPLY_RETRIES = 2
 _WORKSPACE = tempfile.TemporaryDirectory(prefix="tts-audiobook-web-", ignore_cleanup_errors=True)
 
@@ -283,15 +285,19 @@ def _analysis_origin(
         model: str, effort: str, endpoint: str, settings_json: str, local_thinking: str | None,
         performance_cues: bool, character_voices: bool,
 ) -> dict[str, str]:
-    book_id = recovery.book_key(session.book, session.analysis_scope)
     if local_thinking is not None:
         provider = ("ollama", LOCAL_QWEN_MODEL, local_thinking)
     else:
+        if len(settings_json) > MAX_LLM_SETTINGS_LENGTH:
+            raise WebBackendError("The additional request parameters are too large.")
         try:
             extra_params = json.loads(settings_json.strip() or "{}")
         except ValueError:
             extra_params = settings_json
+        except RecursionError:
+            raise WebBackendError("The additional request parameters are nested too deeply.") from None
         provider = ("remote", model.strip(), (endpoint or "").strip(), effort.strip(), extra_params)
+    book_id = recovery.book_key(session.book, session.analysis_scope)
     config = recovery.settings_key(provider, performance_cues, character_voices)
     # Manual edits discard this marker and become the starting point for their own checkpoint.
     if (isinstance(previous, dict) and previous.get("book") == book_id and previous.get("config") == config
@@ -969,18 +975,13 @@ def _read_attributions(project_dir: str) -> AttributionsFile:
 
 
 def _request_settings(api_key: str, model: str, effort: str, endpoint: str, settings_json: str) -> tuple[str, Prefs]:
-    endpoint = (endpoint or "").strip()
-    try:
-        address = urlsplit(endpoint)
-        if (address.scheme not in ("http", "https") or not address.hostname
-                or address.username is not None or address.fragment
-                or (address.hostname == "api.openai.com" and address.scheme != "https")):
-            raise ValueError
-    except ValueError:
-        raise WebBackendError("Enter a full HTTP or HTTPS chat completions endpoint URL.") from None
-
     api_key = api_key.strip()
-    if (address.hostname == "api.openai.com" or api_key) and not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
+    try:
+        endpoint = validate_api_endpoint(endpoint, key=api_key)
+    except StoredApiKeyError as error:
+        raise WebBackendError(str(error)) from None
+
+    if (urlsplit(endpoint).hostname == "api.openai.com" or api_key) and not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", api_key):
         raise WebBackendError("Paste a valid OpenAI API key.")
     model = model.strip()
     if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,200}", model) or (api_key and api_key in model):
@@ -989,11 +990,16 @@ def _request_settings(api_key: str, model: str, effort: str, endpoint: str, sett
     if effort and effort not in _REASONING_EFFORTS:
         raise WebBackendError("Choose a supported reasoning effort.")
     try:
+        if len(settings_json) > MAX_LLM_SETTINGS_LENGTH:
+            raise ValueError
         extra_params = json.loads(settings_json.strip() or "{}")
         if not isinstance(extra_params, dict):
             raise ValueError
-    except ValueError:
+        has_key = api_key and api_key in json.dumps(extra_params, ensure_ascii=False)
+    except (ValueError, RecursionError):
         raise WebBackendError("Enter additional request parameters as a JSON object.") from None
+    if has_key:
+        raise WebBackendError("Remove the API key from the additional request parameters.")
     if extra_params.keys() & {"messages", "model", "store", "stream"}:
         raise WebBackendError("The app sets messages, model, store and stream for character analysis.")
     if effort:

@@ -7,6 +7,7 @@ from zipfile import ZipFile
 from ebooklib import epub
 import pytest
 
+from tts_audiobook_tool import web_book_documents
 from tts_audiobook_tool.app_types import BookSegmentationSettings, SegmentationStrategy
 from tts_audiobook_tool.l import L
 from tts_audiobook_tool.text_ops.epub_extractor import EpubExtractor
@@ -170,6 +171,10 @@ def test_unavailable_invalid_and_unsupported_sources_fail_safely(tmp_path):
     source.write_text("Not an upload", encoding="utf-8")
     with pytest.raises(BookDocumentError, match="upload field"):
         read_book_document(source, upload_root=upload)
+    invalid_epub = upload / "not-an-archive.epub"
+    invalid_epub.write_text("This is ordinary text.", encoding="utf-8")
+    with pytest.raises(BookDocumentError, match="Could not read the EPUB"):
+        read_book_document(invalid_epub, upload_root=upload)
     with pytest.raises(BookDocumentError, match="Word document"):
         book_document_format("unsupported.pdf")
     assert {book_document_format("book" + suffix) for suffix in BOOK_DOCUMENT_SUFFIXES} == {
@@ -183,3 +188,34 @@ def test_unavailable_invalid_and_unsupported_sources_fail_safely(tmp_path):
                          '<w:body><w:p><w:r><w:t>&launch;</w:t></w:r></w:p></w:body></w:document>')
     with pytest.raises(BookDocumentError, match="unsupported XML declaration"):
         read_book_document(source, upload_root=upload)
+
+
+def test_book_upload_checks_file_size_before_reading(tmp_path, monkeypatch):
+    source = tmp_path / "book.txt"
+    source.write_text("The book starts here.", encoding="utf-8")
+    monkeypatch.setattr(web_book_documents, "_MAX_DOCUMENT_SIZE", source.stat().st_size - 1)
+    with pytest.raises(BookDocumentError, match="document is too large"):
+        read_book_document(source, upload_root=tmp_path)
+
+
+def test_epub_import_checks_cumulative_expanded_bytes(tmp_path, monkeypatch):
+    book = epub.EpubBook()
+    book.set_identifier("test-budget")
+    book.set_title("The island")
+    book.set_language("en")
+    chapter = epub.EpubHtml(title="The bank", file_name="island.xhtml", lang="en")
+    chapter.content = "<h1>The bank</h1><p>We crossed the river.</p>"
+    book.add_item(chapter)
+    book.add_item(epub.EpubNav())
+    book.spine = [chapter]
+    book.toc = [chapter]
+    source = tmp_path / "Story.epub"
+    epub.write_epub(str(source), book)
+    with ZipFile(source) as archive:
+        resources = [archive.getinfo(name).file_size for name in (
+            "META-INF/container.xml", "EPUB/content.opf", "EPUB/island.xhtml", "EPUB/nav.xhtml",
+        )]
+    assert "We crossed the river." in read_book_document(source).text
+    monkeypatch.setattr(web_book_documents, "_MAX_EPUB_EXPANDED_SIZE", sum(resources) - 1)
+    with pytest.raises(BookDocumentError, match="expanded EPUB is too large"):
+        read_book_document(source, upload_root=tmp_path)

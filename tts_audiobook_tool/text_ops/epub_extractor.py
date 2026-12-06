@@ -778,13 +778,14 @@ class EpubExtractor:
     def extract_import_chapters(
             epub_path: str,
             extractor: EpubChapterTextExtractor | None = None,
+            *, epub_book: Any = None,
     ) -> EpubChapterExtraction:
         """
         Loads, extracts and assembles the logical sections that EPUB import keeps,
         in order: one per project `BookSection` created by `import_epub`.
         Also used to re-apply formatting to an existing project.
         """
-        source_chapters, book_title, warnings, significant_warnings = EpubExtractor.load_source_chapters(epub_path)
+        source_chapters, book_title, warnings, significant_warnings = EpubExtractor.load_source_chapters(epub_path, epub_book=epub_book)
         EpubExtractor.log_warnings(warnings)
         EpubExtractor.log_warnings([warning for warning in significant_warnings if warning not in warnings])
         extractor = extractor or EpubExtractor.DEFAULT_EXTRACTOR
@@ -1016,23 +1017,27 @@ class EpubExtractor:
         last_phrase.reason = Reason.SECTION_BREAK
 
     @staticmethod
-    def load_source_chapters(epub_path: str) -> tuple[list[EpubSourceChapter], str, list[str], list[str]]:
+    def load_source_chapters(
+            epub_path: str, *, epub_book: Any = None,
+    ) -> tuple[list[EpubSourceChapter], str, list[str], list[str]]:
         if not os.path.exists(epub_path):
             return [], "", [], [f"EPUB file does not exist: {epub_path}"]
         if os.path.splitext(epub_path)[1].lower() != ".epub":
             return [], "", [], [f"File does not have .epub suffix: {epub_path}"]
 
-        try:
-            epub = importlib.import_module("ebooklib.epub")
-        except Exception as e:
-            raise ImportError("Missing dependency EbookLib. Reinstall requirements for EPUB import support.") from e
+        book = epub_book
+        if book is None:
+            try:
+                epub = importlib.import_module("ebooklib.epub")
+            except Exception as e:
+                raise ImportError("Missing dependency EbookLib. Reinstall requirements for EPUB import support.") from e
 
-        try:
-            book = epub.read_epub(epub_path, options={"ignore_ncx": True})
-        except Exception as e:
-            message = f"Error reading EPUB: {e}"
-            L.e(message)
-            return [], "", [], [message]
+            try:
+                book = epub.read_epub(epub_path, options={"ignore_ncx": True})
+            except Exception as e:
+                message = f"Error reading EPUB: {e}"
+                L.e(message)
+                return [], "", [], [message]
 
         book_title = EpubExtractor.extract_book_title(book)
         navigation_targets = EpubExtractor.extract_navigation_targets(book)
@@ -1047,10 +1052,11 @@ class EpubExtractor:
         # Scan-window position that only counts text-bearing documents, so image-only cover and
         # insert pages do not consume front/back matter scan budget.
         reading_spine_position = 0
+        items = EpubExtractor.index_manifest_items(book)
 
         for spine_item in book.spine:
             item_id = spine_item[0] if isinstance(spine_item, tuple) else spine_item
-            item = book.get_item_with_id(item_id)
+            item = items.get(item_id)
             if item is None:
                 warning = EpubExtractor.format_warning("EPUB spine item not found:", str(item_id))
                 warnings.append(warning)
@@ -1176,6 +1182,14 @@ class EpubExtractor:
             significant_warnings.append(warning)
 
         return source_chapters, book_title, warnings, significant_warnings
+
+    @staticmethod
+    def index_manifest_items(book: Any) -> dict[str, Any]:
+        # Preserve EbookLib's first match if malformed books repeat an ID.
+        items = {}
+        for item in book.items:
+            items.setdefault(item.id, item)
+        return items
 
     @staticmethod
     def load_stylesheets(book: Any) -> EpubStylesheets:

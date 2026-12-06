@@ -17,6 +17,7 @@ from tts_audiobook_tool.web_text import (
     resegment_book, section_lines,
     set_project_language, set_titles, set_word_substitutions,
 )
+from tts_audiobook_tool.web_tools import WebToolsError, _uploaded_file
 
 
 def _segmentation_controls(language_label):
@@ -343,8 +344,10 @@ class SectionTextPanel:
                 source = selected_source or fields[0]
                 context = fields[1:]
             try:
+                if selected_source:
+                    source = str(_uploaded_file(selected_source, self.format_source.GRADIO_CACHE, BOOK_DOCUMENT_SUFFIXES))
                 updated, message = reapply_browser_formatting(session, source)
-            except WebBackendError as exc:
+            except (WebBackendError, WebToolsError) as exc:
                 return status_only(str(exc))
             return *book_changed(updated, *context), *self.refresh(updated, section, line, message)
 

@@ -20,7 +20,8 @@ from tts_audiobook_tool.app_support.JsonSaveUtil import JsonArtifactType, JsonSa
 from tts_audiobook_tool.constants_config import PROJECT_MAX_RETRIES_DEFAULT
 from tts_audiobook_tool.speaker_assign.speaker_assign_file_util import SpeakerAssignFileUtil
 from tts_audiobook_tool.web_analysis_recovery import book_key
-from tts_audiobook_tool.web_backend import MAX_ANALYSIS_REQUESTS, BookSession
+from tts_audiobook_tool.web_api_keys import StoredApiKeyError, validate_api_endpoint
+from tts_audiobook_tool.web_backend import MAX_ANALYSIS_REQUESTS, MAX_LLM_SETTINGS_LENGTH, BookSession
 from tts_audiobook_tool.web_projects import (
     SavedProject, WebProjectError, _copy_asset, _copy_render_runs, _decode_snapshot, _document_source, _find_project,
     _is_directory, _is_file, _project_root, _save_snapshot,
@@ -80,30 +81,29 @@ def _safe_controls(raw: dict) -> dict:
         val = raw.get(key)
         if val is None and key in raw:
             controls[key] = None
-        elif type(val) in (int, float) and math.isfinite(val) and val >= 1 and int(val) == val:
+        elif type(val) in (int, float) and 1 <= val <= 2**31 - 1 and int(val) == val:
             controls[key] = int(val)
     for key in ("llm_model", "reasoning_effort", "local_thinking"):
-        if isinstance(raw.get(key), str):
+        if isinstance(raw.get(key), str) and len(raw[key]) <= 200:
             controls[key] = raw[key]
     if isinstance(raw.get("llm_endpoint"), str):
-        endpoint = raw["llm_endpoint"].strip()
         try:
-            url = urlsplit(endpoint)
-            ok = url.scheme in ("https", "http") and url.hostname and url.username is None
-            ok = ok and url.password is None and not url.query and not url.fragment
-        except ValueError:
-            ok = False
-        controls["llm_endpoint"] = endpoint if ok else ""
+            endpoint = validate_api_endpoint(raw["llm_endpoint"])
+            controls["llm_endpoint"] = endpoint if not urlsplit(endpoint).query else ""
+        except StoredApiKeyError:
+            controls["llm_endpoint"] = ""
     if isinstance(raw.get("llm_extra_params"), str):
         params = raw["llm_extra_params"].strip()
         allowed = {"temperature", "top_p", "max_tokens", "max_completion_tokens", "frequency_penalty",
                    "presence_penalty", "seed"}
         try:
+            if len(params) > MAX_LLM_SETTINGS_LENGTH:
+                raise ValueError
             value = json.loads(params or "{}")
             ok = isinstance(value, dict) and value.keys() <= allowed and all(
                 type(v) in (int, float, bool) and math.isfinite(v) for v in value.values()
             )
-        except (ValueError, OverflowError):
+        except (ValueError, OverflowError, RecursionError):
             ok = False
         controls["llm_extra_params"] = params if ok else ""
     return controls

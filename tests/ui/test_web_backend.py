@@ -228,6 +228,33 @@ class TestWebBackend(unittest.TestCase):
                     web_backend.identify_characters(session, "", endpoint=endpoint, settings_json='{"stream": true}')
                 post.assert_called_once()
 
+    def test_request_settings_only_send_credentials_to_https_or_loopback(self):
+        settings = web_backend._request_settings
+        for endpoint, key in (
+            ("https://service.example.invalid/chat", KEY),
+            ("http://[::1]:11434/chat", KEY),
+            ("http://localhost:11434/chat", KEY),
+            ("http://service.example.invalid:11434/chat", ""),
+        ):
+            with self.subTest(endpoint=endpoint):
+                secret, prefs = settings(key, "local-model", "", endpoint, "{}")
+                self.assertEqual((secret, prefs.llm_url), (key, endpoint))
+
+        for endpoint, message in (
+            ("http://service.example.invalid/chat", "HTTPS"),
+            ("https://localhost:65536/chat", "full HTTP"),
+            ("https://localhost:/chat", "full HTTP"),
+            ("https://[::1]service.example.invalid/chat", "full HTTP"),
+            ("https://service.example.invalid\\chat", "full HTTP"),
+            (f"https://service.example.invalid/chat/{KEY}", "Remove the API key"),
+            (f"https://service.example.invalid/chat/{KEY.replace('-', '%2D')}", "Remove the API key"),
+        ):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(web_backend.WebBackendError, message):
+                settings(KEY, "local-model", "", endpoint, "{}")
+
+        with self.assertRaisesRegex(web_backend.WebBackendError, "Remove the API key"):
+            settings(KEY, "local-model", "", "https://service.example.invalid/chat", '{"ignored": "' + KEY + '"}')
+
     def test_book_cast_problem_is_limited_to_selected_lines_using_automatic_casting(self):
         session = self._book_session("unused", sections=2)
         self.assertIsNone(web_backend.book_cast_problem(session))

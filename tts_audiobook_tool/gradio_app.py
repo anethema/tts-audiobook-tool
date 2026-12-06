@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import filecmp
 import logging
+import os
 import re
 from collections import Counter
 from contextlib import contextmanager, nullcontext
@@ -13,6 +14,8 @@ from time import monotonic
 from weakref import ref
 
 import gradio as gr
+from filelock import FileLock, Timeout
+from starlette.middleware import Middleware
 
 from tts_audiobook_tool import web_models
 from tts_audiobook_tool.app_types import Strictness
@@ -60,6 +63,7 @@ from tts_audiobook_tool.web_legacy_project import (
     WebLegacyProjectError, list_console_projects, load_console_project,
 )
 from tts_audiobook_tool.web_line_voice_panel import LineVoicePanel
+from tts_audiobook_tool.web_local_access import LocalWebAccess, browser_cache_for_port, prune_browser_cache
 from tts_audiobook_tool.web_local_tagger import DEFAULT_LOCAL_THINKING, local_qwen
 from tts_audiobook_tool.web_model_panel import ModelPanel
 from tts_audiobook_tool.web_model_setup import ModelSetupProgress, WebModelSetupError, install_model, model_profiles
@@ -1969,21 +1973,38 @@ def main() -> None:
     parser.add_argument("--open", action="store_true", help="Open the browser after launch.")
     parser.add_argument("--terminal-log", action="store_true", help="Also show browser console output in this terminal.")
     args = parser.parse_args()
-    build_app(terminal_log=args.terminal_log).launch(
-        server_name="127.0.0.1",
-        server_port=args.port,
-        inbrowser=args.open,
-        share=False,
-        show_error=False,
-        footer_links=[],
-        max_file_size="2gb",
-        enable_monitoring=False,
-        ssr_mode=False,
-        mcp_server=False,
-        app_kwargs={"routes": [reader_mount()]},
-        css=CSS,
-        theme=studio_theme(),
-    )
+    cache = browser_cache_for_port(args.port)
+    # Keep downloads available across restarts and expire old files before the
+    # port is live. Different Studio ports use separate caches.
+    lock = FileLock(cache.parent / f"{args.port}.lock", timeout=0, mode=0o600)
+    try:
+        lock.acquire()
+    except Timeout:
+        parser.error(f"The browser app is already using port {args.port}.")
+    try:
+        prune_browser_cache(cache)
+        os.environ["GRADIO_TEMP_DIR"] = str(cache)
+        os.environ.pop("GRADIO_ALLOWED_PATHS", None)
+        app = build_app(terminal_log=args.terminal_log)
+        app.delete_cache = None  # Gradio otherwise deletes active files on shutdown as well as expiring old ones.
+        app.launch(
+            server_name="127.0.0.1",
+            server_port=args.port,
+            inbrowser=args.open,
+            share=False,
+            show_error=False,
+            footer_links=[],
+            max_file_size="2gb",
+            enable_monitoring=False,
+            ssr_mode=False,
+            mcp_server=False,
+            root_path="",
+            app_kwargs={"routes": [reader_mount()], "middleware": [Middleware(LocalWebAccess, cache=cache)]},
+            css=CSS,
+            theme=studio_theme(),
+        )
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":
