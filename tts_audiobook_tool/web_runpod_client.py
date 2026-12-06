@@ -10,6 +10,7 @@ import requests
 MAX_PARALLEL_SUBMISSIONS = 32
 JOB_TTL_SECONDS = 7 * 24 * 3600
 _BUSY = {"IN_QUEUE", "IN_PROGRESS"}
+_STAGE_RETRYABLE = {"FAILED", "CANCELLED", "TIMED_OUT", "EXPIRED"}
 _STAGE_WAIT_SECONDS = 30 * 60
 
 
@@ -88,16 +89,34 @@ class RunpodClient:
     def cancel(self, job_id: str):
         self._request("POST", f"cancel/{_job_id(job_id)}", allow_missing=True)
 
-    def invoke(self, payload: dict, *, cancel_event=None, on_status=None) -> dict:
+    def invoke(self, payload: dict, *, cancel_event=None, on_status=None,
+               stage_job_id=None, on_stage_job=None) -> dict:
         staging = payload.get("action") == "stage"
         if cancel_event is not None and cancel_event.is_set():
             raise RunpodError("Generation stopped.")
         start = time.monotonic()
         operation, timeout = ("runsync?wait=2000", 10) if staging else ("runsync?wait=60000", 75)
-        result = self._request("POST", operation, body={"input": payload}, timeout=timeout)
+        result = None
+        if staging and stage_job_id is not None:
+            result = self.status(stage_job_id, timeout=timeout)
+            status, output = result.get("status"), result.get("output")
+            if (status in _STAGE_RETRYABLE or
+                    (status == "COMPLETED" and (not isinstance(output, dict) or "error" in output))):
+                if on_stage_job:
+                    on_stage_job(None)
+                result = None
+                stage_job_id = None
+        if result is None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RunpodError("Generation stopped.")
+            result = self._request("POST", operation, body={"input": payload}, timeout=timeout)
+            if staging and result.get("id") is not None:
+                stage_job_id = _job_id(result["id"])
+                if on_stage_job:
+                    on_stage_job(stage_job_id)
         deadline = start + _STAGE_WAIT_SECONDS if staging else time.monotonic() + 300
         if result.get("status") in _BUSY:
-            job_id = _job_id(result.get("id"))
+            job_id = stage_job_id if stage_job_id is not None else _job_id(result.get("id"))
             if staging and on_status is not None:
                 on_status("Waiting for a Runpod worker to prepare the book. A cold start can take several minutes.")
             try:
@@ -126,6 +145,8 @@ class RunpodClient:
                         raise RunpodError(
                             f"Could not confirm cancellation of Runpod storage job {job_id}. Check the Runpod queue."
                         ) from None
+                    if staging and on_stage_job:
+                        on_stage_job(None)
                 raise
         output = result.get("output")
         if result.get("status") != "COMPLETED" or not isinstance(output, dict) or "error" in output:

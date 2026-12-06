@@ -218,24 +218,47 @@ def _cancelled(event):
     return event is not None and event.is_set()
 
 
+def _stage_snapshot(session, db, plan, client, cancel_event, on_status):
+    packed = safe_child(root(session), f"{plan['snapshot']}.gz").read_bytes()
+    if hashlib.sha256(packed).hexdigest() != plan["sha256"]:
+        raise RunpodError("The local Runpod book snapshot failed verification.")
+    parts = (len(packed) + _PART_SIZE - 1) // _PART_SIZE
+    for part in range(parts):
+        if _cancelled(cancel_event):
+            return
+        saved = db.execute("SELECT * FROM staging WHERE plan=? AND part=?", (plan["id"], part)).fetchone()
+        if saved and saved["acknowledged"]:
+            continue
+
+        def remember_job(job_id):
+            with db:
+                if job_id is None:
+                    db.execute("DELETE FROM staging WHERE plan=? AND part=?", (plan["id"], part))
+                else:
+                    db.execute("INSERT OR REPLACE INTO staging(plan,part,job_id) VALUES (?,?,?)",
+                               (plan["id"], part, job_id))
+
+        payload = {"version": 1, "action": "stage", "snapshot": plan["snapshot"], "sha256": plan["sha256"],
+                   "part": part, "parts": parts,
+                   "data": base64.b64encode(packed[part*_PART_SIZE:(part+1)*_PART_SIZE]).decode("ascii")}
+        reply = client.invoke(payload, cancel_event=cancel_event, on_status=on_status,
+                              stage_job_id=saved["job_id"] if saved else None, on_stage_job=remember_job)
+        if reply.get("snapshot") != plan["snapshot"] or type(reply.get("part")) is not int or reply["part"] != part:
+            remember_job(None)
+            raise RunpodError("The Runpod worker did not acknowledge the book snapshot.")
+        with db:
+            db.execute(
+                "INSERT INTO staging(plan,part,acknowledged) VALUES (?,?,1) "
+                "ON CONFLICT(plan,part) DO UPDATE SET acknowledged=1", (plan["id"], part),
+            )
+    with db:
+        db.execute("UPDATE plans SET staged=1 WHERE id=?", (plan["id"],))
+    plan["staged"] = 1
+
+
 def _submit(session, db, plan, client, cancel_event=None, *, on_status=None):
     if plan["sha256"] and not plan["staged"]:
-        packed = safe_child(root(session), f"{plan['snapshot']}.gz").read_bytes()
-        if hashlib.sha256(packed).hexdigest() != plan["sha256"]:
-            raise RunpodError("The local Runpod book snapshot failed verification.")
-        parts = (len(packed) + _PART_SIZE - 1) // _PART_SIZE
-        for part in range(parts):
-            if _cancelled(cancel_event):
-                return
-            payload = {"version": 1, "action": "stage", "snapshot": plan["snapshot"], "sha256": plan["sha256"],
-                       "part": part, "parts": parts,
-                       "data": base64.b64encode(packed[part*_PART_SIZE:(part+1)*_PART_SIZE]).decode("ascii")}
-            reply = client.invoke(payload, cancel_event=cancel_event, on_status=on_status)
-            if reply.get("snapshot") != plan["snapshot"] or reply.get("part") != part:
-                raise RunpodError("The Runpod worker did not acknowledge the book snapshot.")
-        with db:
-            db.execute("UPDATE plans SET staged=1 WHERE id=?", (plan["id"],))
-        plan["staged"] = 1
+        _stage_snapshot(session, db, plan, client, cancel_event, on_status)
 
     with ThreadPoolExecutor(max_workers=plan["max_in_flight"]) as pool:
         while not _cancelled(cancel_event):
@@ -414,6 +437,14 @@ def resume_runpod_render(session, *, endpoint_id, api_key):
         return describe(db, plan)
 
 
+def _cancel_job(client, job_id):
+    try:
+        client.cancel(job_id)
+    except RunpodError:
+        if client.status(job_id).get("status") not in _TERMINAL:
+            raise
+
+
 def cancel_runpod_render(session, *, endpoint_id, api_key):
     client = RunpodClient(endpoint_id, api_key)
     with manifest(session, write=True) as db:
@@ -424,6 +455,15 @@ def cancel_runpod_render(session, *, endpoint_id, api_key):
         uncertain = 0
         failures = 0
         for row in db.execute(
+            "SELECT part,job_id FROM staging WHERE plan=? AND acknowledged=0", (plan["id"],),
+        ).fetchall():
+            try:
+                _cancel_job(client, row["job_id"])
+                with db:
+                    db.execute("DELETE FROM staging WHERE plan=? AND part=?", (plan["id"], row["part"]))
+            except RunpodError:
+                failures += 1
+        for row in db.execute(
             "SELECT * FROM shards WHERE plan=? AND state IN ('submitted','uncertain','recover','awaiting')", (plan["id"],)
         ).fetchall():
             try:
@@ -431,11 +471,7 @@ def cancel_runpod_render(session, *, endpoint_id, api_key):
                 if job_id:
                     with db:
                         db.execute("UPDATE shards SET job_id=?,state='submitted' WHERE token=?", (job_id, row["token"]))
-                    try:
-                        client.cancel(job_id)
-                    except RunpodError:
-                        if client.status(job_id).get("status") not in _TERMINAL:
-                            raise
+                    _cancel_job(client, job_id)
                 elif time.time() - row["submitted"] < JOB_TTL_SECONDS:
                     uncertain += 1
             except RunpodError:

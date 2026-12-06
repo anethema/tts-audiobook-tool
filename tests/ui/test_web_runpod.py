@@ -162,7 +162,17 @@ def test_runpod_stage_polls_the_original_job_past_five_minutes(queue, monkeypatc
         with pytest.raises(RunpodError, match="stage-job.*resuming the saved render"):
             web_runpod.start_runpod_render(session, CAST, **AUTH, on_status=updates.append)
         assert elapsed == 30 * 60 and not fake.submissions
-    assert sum(method == "POST" for method, _ in calls) == 1
+
+        # A fresh client has no in-memory knowledge of the first POST.
+        finish = True
+        reconnected = RunpodClient(**AUTH)
+        monkeypatch.setattr(reconnected, "_request", request)
+        monkeypatch.setattr(fake, "invoke", lambda payload, **options:
+                            reconnected.invoke(payload, **options) if payload["action"] == "stage" else invoke(payload))
+        web_runpod.resume_runpod_render(session, **AUTH)
+        assert "2/2" in web_runpod.refresh_runpod_render(session, **AUTH)[0]
+        assert len(fake.submissions) == 1
+    assert sum(method == "POST" for method, operation in calls if operation == "runsync?wait=2000") == 1
     assert len(updates) == 1 and "waiting" in updates[0].lower()
 
 
@@ -187,6 +197,99 @@ def test_stop_cancels_queued_runpod_stage_job(queue, monkeypatch):
     assert calls == [("POST", "runsync?wait=2000"), ("POST", "cancel/stage-job")]
     assert not fake.submissions
     assert "stopped" in web_runpod.cancel_runpod_render(session, **AUTH)
+
+
+@pytest.mark.parametrize("terminal", [
+    {"status": "EXPIRED"}, {"status": "COMPLETED", "output": {"error": "volume unavailable"}},
+], ids=["expired-job", "worker-error"])
+def test_failed_staging_part_is_reuploaded_without_resending_completed_parts(queue, monkeypatch, terminal):
+    session, fake = queue
+    client = RunpodClient(**AUTH)
+    invoke = fake.invoke
+    uploads = []
+    reconnected = False
+    monkeypatch.setattr(web_runpod, "_PART_SIZE", 128)
+
+    def request(method, operation, *, body=None, **_options):
+        if method == "POST":
+            assert operation == "runsync?wait=2000"
+            payload = body["input"]
+            uploads.append(payload)
+            part = payload["part"]
+            if part == 1 and not reconnected:
+                return {"status": "IN_QUEUE", "id": "lost-stage-job"}
+            return {"status": "COMPLETED", "id": f"stage-{part}", "output": invoke(payload)}
+        assert operation == "status/lost-stage-job"
+        if not reconnected:
+            raise RunpodError("connection interrupted")
+        return terminal
+
+    monkeypatch.setattr(web_runpod_client, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda seconds: None))
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(fake, "invoke", lambda payload, **options:
+                        client.invoke(payload, **options) if payload["action"] == "stage" else invoke(payload))
+
+    with pytest.raises(RunpodError, match="connection interrupted"):
+        web_runpod.start_runpod_render(session, CAST, **AUTH)
+    assert [payload["part"] for payload in uploads] == [0, 1]
+    assert not fake.submissions
+
+    reconnected = True
+    web_runpod.resume_runpod_render(session, **AUTH)
+    assert "2/2" in web_runpod.refresh_runpod_render(session, **AUTH)[0]
+    assert [payload["part"] for payload in uploads] == [0, 1, *range(1, uploads[0]["parts"])]
+    assert uploads[1] == uploads[2]
+    assert len(fake.submissions) == 1
+
+
+def test_mismatched_staging_receipt_cannot_complete_upload(queue, monkeypatch):
+    session, fake = queue
+    client = RunpodClient(**AUTH)
+    invoke = fake.invoke
+    calls = []
+    matches = False
+
+    def request(method, operation, *, body=None, **_options):
+        calls.append((method, operation))
+        payload = body["input"]
+        output = invoke(payload) if matches else {"snapshot": payload["snapshot"], "part": False}
+        return {"status": "COMPLETED", "id": "stage-job", "output": output}
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(fake, "invoke", lambda payload, **options:
+                        client.invoke(payload, **options) if payload["action"] == "stage" else invoke(payload))
+
+    with pytest.raises(RunpodError, match="did not acknowledge"):
+        web_runpod.start_runpod_render(session, CAST, **AUTH)
+    assert not fake.submissions
+
+    matches = True
+    assert "2/2" in web_runpod.refresh_runpod_render(session, **AUTH)[0]
+    assert calls == [("POST", "runsync?wait=2000"), ("POST", "runsync?wait=2000")]
+
+
+def test_cancel_saved_staging_job_after_connection_lost(queue, monkeypatch):
+    session, fake = queue
+    client = RunpodClient(**AUTH)
+    calls = []
+
+    def request(method, operation, **_options):
+        calls.append((method, operation))
+        if method == "POST":
+            return {"status": "IN_QUEUE", "id": "saved-stage-job"}
+        raise RunpodError("connection interrupted")
+
+    monkeypatch.setattr(web_runpod_client, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda seconds: None))
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(fake, "invoke", client.invoke)
+    with pytest.raises(RunpodError, match="connection interrupted"):
+        web_runpod.start_runpod_render(session, CAST, **AUTH)
+    cancelled = []
+    monkeypatch.setattr(fake, "cancel", cancelled.append)
+    assert "stopped" in web_runpod.cancel_runpod_render(session, **AUTH)
+    assert cancelled == ["saved-stage-job"]
+    assert calls == [("POST", "runsync?wait=2000"), ("GET", "status/saved-stage-job")]
+    assert not fake.submissions
 
 
 def test_partial_result_requires_explicit_resume_and_reuses_remote_token(queue):

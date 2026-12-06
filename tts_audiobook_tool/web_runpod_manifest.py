@@ -57,6 +57,10 @@ def manifest(session, *, write: bool = False) -> Iterator[sqlite3.Connection | N
                         polled REAL NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS by_plan ON shards(plan, state, polled);
+                    CREATE TABLE IF NOT EXISTS staging (
+                        plan INTEGER NOT NULL, part INTEGER NOT NULL, job_id TEXT,
+                        acknowledged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (plan, part)
+                    );
                 """)
             yield connection
     except Timeout:
