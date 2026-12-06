@@ -60,6 +60,7 @@ def studio_theme() -> gr.themes.Soft:
 
 
 STUDIO_CSS = """
+html { scrollbar-gutter: stable; }
 .gradio-container {
     --studio-accent-text: #00645c;
     --studio-accent-surface: #e7f3ef;
@@ -107,11 +108,6 @@ STUDIO_CSS = """
 .studio-card-heading h2 { font-size: 1.12rem; font-weight: 700; letter-spacing: -0.025em; }
 #studio-workspace { display: grid; grid-template-columns: minmax(255px, 1fr) minmax(0, 3.3fr); gap: 16px; }
 #studio-workspace > * { min-width: 0 !important; }
-#studio-workspace:has([aria-controls="series-builder-tab"][aria-selected="true"]) {
-    grid-template-columns: minmax(0, 1fr);
-}
-#studio-workspace:has([aria-controls="series-builder-tab"][aria-selected="true"]) > #voice-settings { display: none; }
-#series-builder-tab { width: 100%; max-width: 1060px; margin-inline: auto; }
 #studio-tabs > .tab-wrapper { border: 0; padding-bottom: 0; }
 #studio-tabs > .tab-wrapper > [role="tablist"] {
     display: flex;
