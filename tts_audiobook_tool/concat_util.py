@@ -1,5 +1,7 @@
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 import json
 import math
 import os
@@ -13,6 +15,7 @@ from tts_audiobook_tool import app_support
 from tts_audiobook_tool.app_support import app_hint_util
 from tts_audiobook_tool.app_support import app_paths
 from tts_audiobook_tool.app_support import dev_hooks_loader
+from tts_audiobook_tool.assembly_resources import assembly_cpu_count, run_background_assembly
 from tts_audiobook_tool.system_support.browser import get_chromium_info, launch_player_with_chromium
 from tts_audiobook_tool.app_types import SectionMarkerMode, ExportType, HighShelfEq, NormalizationSpecs, RoomReverb, RoomReverbStereo, Sound
 from tts_audiobook_tool import ask
@@ -21,7 +24,7 @@ from tts_audiobook_tool.project_support.project_book_util import ProjectBookUtil
 from tts_audiobook_tool.project_support.voice_spatial_policy import VoiceSpatialPolicy
 from tts_audiobook_tool.project_support.project_serialization_util import ProjectSerializationUtil
 from tts_audiobook_tool.project_support.segment_transcript_util import SegmentTranscriptUtil
-from tts_audiobook_tool.sound.loudness_leveling import LevelingStats, LoudnessLeveling
+from tts_audiobook_tool.sound.loudness_leveling import LevelingResult, LevelingStats, LoudnessLeveling
 from tts_audiobook_tool.sound import audio_writers, m4b_chapter_util
 from tts_audiobook_tool.sound.aac_checkpoint import (
     CHECKPOINT_NORMALIZATION, is_take_path,
@@ -31,6 +34,7 @@ from tts_audiobook_tool.sound.aac_checkpoint import (
 from tts_audiobook_tool.sound.aac_packet_export import (
     AacPacketExport, PacketExportUnavailable, PacketTake, is_packet_copy_candidate,
 )
+from tts_audiobook_tool.sound.assembly_preparation import FlacPreparation, inspect_flac_preparation, prepare_in_order
 from tts_audiobook_tool.sound.audio_writers import AudioWriteError, AudioWriter, Chapter
 from tts_audiobook_tool.l import L
 from tts_audiobook_tool.project import Project
@@ -58,6 +62,11 @@ from tts_audiobook_tool.app_types.timed_phrase import TimedPhrase
 from tts_audiobook_tool.app_types.output_range_info import OutputRangeInfo
 from tts_audiobook_tool.text_util import make_terminal_hyperlink
 from tts_audiobook_tool.util import *
+
+
+_MIN_PARALLEL_AAC_CLIPS = 32
+_MIN_PARALLEL_AAC_SECONDS = 120.0
+_MAX_AAC_WORKERS = 4
 
 
 def _validate_sentence_gap_timings(
@@ -115,6 +124,15 @@ class ConcatRenderResult:
             for gap_map in self.gap_trim_maps
             if gap_map
         )
+
+
+@dataclass(frozen=True)
+class _PreparedSegment:
+    sound: Sound | PacketTake
+    gap_trim_map: GapTrimMap | None = None
+    leveling: LevelingResult | None = None
+    leading_silence: float = 0.0
+    trailing_silence: float = 0.0
 
 
 class ConcatUtil:
@@ -365,8 +383,11 @@ class ConcatUtil:
             else use_upsampler
         )
         upsampler_unload_error = ""
+        concatenate = ConcatUtil.concatenate_sound_segments
+        if not use_upsampler:
+            concatenate = partial(run_background_assembly, concatenate)
         try:
-            result = ConcatUtil.concatenate_sound_segments(
+            result = concatenate(
                 concat_path,
                 phrases_and_paths,
                 print_progress=True,
@@ -531,6 +552,7 @@ class ConcatUtil:
         container_metadata: dict[str, str] | None = None,
         *,
         _allow_packet_export: bool = True,
+        _preparation_workers: int | None = None,
     ) -> ConcatRenderResult | str:
         """
         Concatenates a list of files to a destination file (FLAC or AAC/M4B by
@@ -670,8 +692,7 @@ class ConcatUtil:
         # without its trailing pause) until the next present segment is rendered,
         # so the inserted pause can be adjusted using the pseudo-silence measured
         # at the end of the held segment and the start of the next one.
-        # pending = (sound_no_pause, phrase, index, path)
-        pending: tuple[Sound | PacketTake, Phrase, int, str] | None = None
+        pending: tuple[_PreparedSegment, int] | None = None
 
         # Room tone setting: a constant noise bed under the whole output.
         # Created on first use, at the rendered audio's sample rate.
@@ -679,17 +700,17 @@ class ConcatUtil:
         # One shared spatial processor; its room tails span voice changes.
         spatial = VoiceSpatialProcessor(channels=channels, room_reverb_stereo=room_reverb_stereo)
 
-        def flush_pending(next_sound: Sound | PacketTake | None, following_text: str = "") -> None:
+        def flush_pending(next_segment: _PreparedSegment | None, following_text: str = "") -> None:
             """
             Appends the (possibly compensated) trailing pause to the held
-            segment and streams it to the output writer. `next_sound` is the following
-            segment's rendered sound (without pause), or None for the final
-            segment (no compensation applied).
+            segment and streams it to the output writer.
             """
             nonlocal duration_sum, noise_bed
             assert pending is not None
-            sound, phrase, idx, path = pending
-            is_final_segment = next_sound is None
+            prepared, idx = pending
+            phrase, path = phrases_and_paths[idx]
+            sound = prepared.sound
+            is_final_segment = next_segment is None
             pause_target = reason_pauses.get_join_pause(phrase, following_text)
 
             break_effect = tracker.next_break_effect(
@@ -702,27 +723,9 @@ class ConcatUtil:
             # Pseudo-silence at the boundary counts toward the pause or break
             # effect gap (see PSEUDO_SILENCE_COMPENSATION_ENABLED)
             end_pseudo = start_pseudo = 0.0
-            if ConcatUtil.PSEUDO_SILENCE_COMPENSATION_ENABLED and next_sound is not None:
-                # FYI, start/end silence measurements not idempotent wrt upsampling vs not
-                if isinstance(sound, PacketTake):
-                    end_pseudo = sound.profile.trailing_silence
-                else:
-                    end_silence_start = SilenceUtil.get_end_silence(
-                        sound,
-                        max_seconds=ConcatUtil.PSEUDO_SILENCE_MAX_SECONDS,
-                        threshold_db_relative_to_peak=ConcatUtil.PSEUDO_SILENCE_THRESHOLD_DB,
-                    )
-                    if end_silence_start is not None:
-                        end_pseudo = max(0.0, min(sound.duration - end_silence_start, sound.duration))
-                if isinstance(next_sound, PacketTake):
-                    start_pseudo = next_sound.profile.leading_silence
-                else:
-                    start_pseudo = SilenceUtil.get_start_silence(
-                        next_sound,
-                        max_seconds=ConcatUtil.PSEUDO_SILENCE_MAX_SECONDS,
-                        threshold_db_relative_to_peak=ConcatUtil.PSEUDO_SILENCE_THRESHOLD_DB,
-                    ) or 0.0
-
+            if next_segment is not None:
+                end_pseudo = prepared.trailing_silence
+                start_pseudo = next_segment.leading_silence
                 if end_pseudo + start_pseudo > 0:
                     base = reason_pauses.get_pause_for(break_effect) if break_effect is not None else pause_target
                     L.d(f"\n\npseudosilence - effect={break_effect} base={base:.3f} end={end_pseudo:.3f} start={start_pseudo:.3f} AMOUNT={end_pseudo + start_pseudo}\n")
@@ -777,115 +780,172 @@ class ConcatUtil:
                 s = f"{time_stamp(duration_sum, with_tenth=False)} {Path(path).stem[:80]} ... "
                 print("\x1b[1G" + s, end="\033[K", flush=True)
 
+        present_indices = [index for index, (_, path) in enumerate(phrases_and_paths) if path]
+        inspected: dict[int, FlacPreparation | None] = {}
+
+        def interrupted() -> bool:
+            return Interrupts().did_interrupt
+
+        def inspect_clip(index: int) -> FlacPreparation | None:
+            path = phrases_and_paths[index][1]
+            sentence_silence = min_sentence_silence
+            if sentence_silence > 0 and not get_segment_stt_info_path(path).exists():
+                sentence_silence = 0.0
+            return inspect_flac_preparation(path, sentence_silence)
+
+        def estimate_segment_bytes(index: int) -> int | None:
+            info = inspected.pop(index) if index in inspected else inspect_clip(index)
+            return info.bytes_needed if info is not None else None
+
+        preparation_workers = 0
+        aac_workers = 1
+        if packet_export is None and not use_upsampler:
+            if _preparation_workers is None:
+                available_cpus = assembly_cpu_count()
+                # Leave one CPU for joins, spatial effects and muxing.
+                preparation_workers = available_cpus - 1
+                # Independent AAC groups need long stretches of digital silence at joins.
+                if (available_cpus >= 4 and not has_reverb and room_tone_db is None
+                        and Path(dest_path).suffix.lower() == ".m4b"
+                        and len(present_indices) >= _MIN_PARALLEL_AAC_CLIPS):
+                    source_duration = 0.0
+                    for index in present_indices:
+                        if interrupted():
+                            Interrupts().clear()
+                            return "Interrupted by user"
+                        info = inspected[index] = inspect_clip(index)
+                        if info is not None:
+                            source_duration += info.duration
+                        if source_duration >= _MIN_PARALLEL_AAC_SECONDS:
+                            aac_workers = min(available_cpus // 2, _MAX_AAC_WORKERS)
+                            preparation_workers -= aac_workers
+                            break
+            elif _preparation_workers > 1:
+                preparation_workers = _preparation_workers
+            preparation_workers = min(preparation_workers, len(present_indices))
+
         try:
-            writer = packet_export or ConcatUtil.open_output_writer(
-                dest_path, aac_bitrate=aac_bitrate, channels=channels, metadata=container_metadata,
-            )
+            if packet_export is not None:
+                writer = packet_export
+            elif aac_workers > 1:
+                writer = ConcatUtil.open_output_writer(
+                    dest_path, aac_bitrate=aac_bitrate, channels=channels, metadata=container_metadata,
+                    aac_workers=aac_workers, cancel_check=interrupted,
+                )
+            else:
+                writer = ConcatUtil.open_output_writer(
+                    dest_path, aac_bitrate=aac_bitrate, channels=channels, metadata=container_metadata,
+                )
         except AudioWriteError as e:
-            Interrupts().clear()
+            if Interrupts().clear():
+                return "Interrupted by user"
             return f"Error creating audio file: {e}"
 
-        def hold_segment(sound: Sound | PacketTake, phrase: Phrase, index: int, path: str) -> None:
-            nonlocal pending
-            if isinstance(sound, PacketTake) and loudness is not None:
-                leveling_stats.count += 1
-                leveling_stats.unmeasured += sound.profile.measured_lufs is None
-                leveling_stats.clamped += sound.profile.gain_clamped
-            # The next segment supplies the start of the pause compensation.
-            if pending is not None:
-                flush_pending(sound, phrase.text)
-            pending = (sound, phrase, index, path)
+        def with_edge_silence(
+            index: int, sound: Sound | PacketTake,
+            gap_trim_map: GapTrimMap | None = None, leveling: LevelingResult | None = None,
+        ) -> _PreparedSegment:
+            leading = trailing = 0.0
+            if ConcatUtil.PSEUDO_SILENCE_COMPENSATION_ENABLED:
+                if isinstance(sound, PacketTake):
+                    leading = sound.profile.leading_silence
+                    trailing = sound.profile.trailing_silence
+                else:
+                    if index != present_indices[0]:
+                        leading = SilenceUtil.get_start_silence(
+                            sound,
+                            max_seconds=ConcatUtil.PSEUDO_SILENCE_MAX_SECONDS,
+                            threshold_db_relative_to_peak=ConcatUtil.PSEUDO_SILENCE_THRESHOLD_DB,
+                        ) or 0.0
+                    if index != present_indices[-1]:
+                        end_silence_start = SilenceUtil.get_end_silence(
+                            sound,
+                            max_seconds=ConcatUtil.PSEUDO_SILENCE_MAX_SECONDS,
+                            threshold_db_relative_to_peak=ConcatUtil.PSEUDO_SILENCE_THRESHOLD_DB,
+                        )
+                        if end_silence_start is not None:
+                            trailing = max(0.0, min(sound.duration - end_silence_start, sound.duration))
+            return _PreparedSegment(sound, gap_trim_map, leveling, leading, trailing)
+
+        def prepare_segment(index: int, cancelled: Callable[[], bool]) -> _PreparedSegment | str:
+            phrase, path = phrases_and_paths[index]
+            take = None
+            if packet_export is not None and is_take_path(path):
+                take = packet_export.read_take(path, loudness, voice_volume_dbs[index])
+                if take is not None and not limit_silence_gaps and min_sentence_silence <= 0:
+                    return with_edge_silence(index, take)
+
+            temporary_upscaled_path = f"{dest_path}.lava-{index}.flac" if use_upsampler else ""
+            try:
+                if temporary_upscaled_path:
+                    upsample_error = ModelWorker.upsample_file_blocking(path, temporary_upscaled_path)
+                    if upsample_error:
+                        return upsample_error
+                rendered = SoundPipeline.make_concat_rendered_sound_segment(
+                    phrase, temporary_upscaled_path or path, high_shelf, reason_pauses=reason_pauses,
+                    use_upsampler=False, add_pause=False,
+                )
+            finally:
+                if temporary_upscaled_path:
+                    delete_silently(temporary_upscaled_path)
+            if isinstance(rendered, str):
+                return rendered
+            if cancelled():
+                return "Interrupted by user"
+
+            # Extend shorter sentence gaps first, then trim long gaps. Both
+            # edits are recorded against the saved clip for word-timing remapping.
+            sound, insertions = ConcatUtil.extend_sentence_gaps_for_segment(
+                rendered, path, min_sentence_silence,
+            )
+            sound, gap_trims = SoundPipeline.limit_silence_gaps_with_trims(
+                sound, enabled=limit_silence_gaps, max_gap_duration=limit_silence_gaps_duration,
+            )
+            gap_trim_map = None
+            if gap_trims or insertions:
+                gap_trim_map = GapTrimMap(rendered.duration, gap_trims, insertions)
+            elif take is not None:
+                return with_edge_silence(index, take)
+            if cancelled():
+                return "Interrupted by user"
+
+            # Measure after shaping and before the pause and panning so that
+            # level, voice volume and room send use the existing export policy.
+            leveled = None
+            if loudness is not None:
+                leveled = LoudnessLeveling.level(
+                    sound, loudness, pan=voice_pans[index], channels=channels, volume_db=voice_volume_dbs[index],
+                )
+                sound = leveled.sound
+            if cancelled():
+                return "Interrupted by user"
+            return with_edge_silence(index, sound, gap_trim_map, leveled)
 
         try:
-            for i, (phrase, path) in enumerate(phrases_and_paths):
-
-                if not path:
-                    # durations[i] already 0.0
-                    continue
-                if Interrupts().did_interrupt:
-                    Interrupts().clear()
-                    writer.abort()
-                    return "Interrupted by user"
-
-                take = None
-                if packet_export is not None and is_take_path(path):
-                    take = packet_export.read_take(path, loudness, voice_volume_dbs[i])
-                    if take is not None and not limit_silence_gaps and min_sentence_silence <= 0:
-                        hold_segment(take, phrase, i, path)
-                        continue
-
-                render_path = path
-                temporary_upscaled_path = ""
-                if use_upsampler:
-                    temporary_upscaled_path = f"{dest_path}.lava-{i}.flac"
-                    upsample_error = ModelWorker.upsample_file_blocking(
-                        path,
-                        temporary_upscaled_path,
-                    )
-                    if upsample_error:
+            segments = prepare_in_order(
+                present_indices, prepare_segment, estimate_segment_bytes, interrupted, preparation_workers,
+            )
+            with closing(segments):
+                for index, prepared in segments:
+                    if isinstance(prepared, str):
+                        Interrupts().clear()
                         writer.abort()
-                        delete_silently(temporary_upscaled_path)
-                        return upsample_error
-                    render_path = temporary_upscaled_path
+                        return prepared
+                    gap_trim_maps[index] = prepared.gap_trim_map
+                    if prepared.leveling is not None:
+                        leveling_stats.add(prepared.leveling)
+                    elif isinstance(prepared.sound, PacketTake) and loudness is not None:
+                        leveling_stats.count += 1
+                        leveling_stats.unmeasured += prepared.sound.profile.measured_lufs is None
+                        leveling_stats.clamped += prepared.sound.profile.gain_clamped
+                    if pending is not None:
+                        flush_pending(prepared, phrases_and_paths[index][0].text)
+                    pending = (prepared, index)
 
-                try:
-                    result = SoundPipeline.make_concat_rendered_sound_segment(
-                        phrase, render_path, high_shelf,
-                        reason_pauses=reason_pauses,
-                        use_upsampler=False,
-                        add_pause=False,
-                    )
-                finally:
-                    if temporary_upscaled_path:
-                        delete_silently(temporary_upscaled_path)
-                if isinstance(result, str): # error
-                    writer.abort()
-                    return result
-
-                curr_sound = result
-
-                # Short sentence-boundary silences are extended first, then over-long
-                # gaps are cut (the extension target is capped at the max above, so
-                # the two don't undo each other). Sidecar timings are against the
-                # saved audio, hence the map below accounts for both steps.
-                curr_sound, insertions = ConcatUtil.extend_sentence_gaps_for_segment(
-                    curr_sound, path, min_sentence_silence
-                )
-
-                # Over-long internal silence gaps are cut here rather than at
-                # generation time, so re-concatenating saved audio with a different
-                # threshold re-cuts it without regenerating. Word timings were
-                # recorded against the un-cut audio, hence the map.
-                curr_sound, gap_trims = SoundPipeline.limit_silence_gaps_with_trims(
-                    curr_sound,
-                    enabled=limit_silence_gaps,
-                    max_gap_duration=limit_silence_gaps_duration,
-                )
-                if gap_trims or insertions:
-                    gap_trim_maps[i] = GapTrimMap(result.duration, gap_trims, insertions)
-                elif take is not None:
-                    hold_segment(take, phrase, i, path)
-                    continue
-
-                # Loudness leveling: after all per-segment shaping (high shelf
-                # included, which affects K-weighted loudness), before the pause
-                # and panning. Pseudo-silence detection below is relative to the
-                # segment's peak, so it's unaffected by the gain. The voice's
-                # volume lowers the leveled segment; the narration feeds its room
-                # at that level, so the voice's dry/wet balance is unchanged.
-                if loudness is not None:
-                    leveled = LoudnessLeveling.level(
-                        curr_sound, loudness, pan=voice_pans[i], channels=channels, volume_db=voice_volume_dbs[i],
-                    )
-                    leveling_stats.add(leveled)
-                    curr_sound = leveled.sound
-
-                if Interrupts().did_interrupt:
-                    Interrupts().clear()
-                    writer.abort()
-                    return "Interrupted by user"
-
-                hold_segment(curr_sound, phrase, i, path)
+            if interrupted():
+                Interrupts().clear()
+                writer.abort()
+                return "Interrupted by user"
 
             # Flush the final held segment. No following segment exists, so no
             # pseudo-silence compensation is applied (hardcoded pause is used).
@@ -905,8 +965,6 @@ class ConcatUtil:
             if print_progress:
                 ConcatUtil.print_render_metrics(gap_trim_maps, leveling_stats if loudness is not None else None, loudness)
 
-            Interrupts().clear()
-
             # Chapters need the final rendered durations, so they're set last,
             # just before the container is finalized
             if packet_export is not None:
@@ -919,6 +977,7 @@ class ConcatUtil:
                 if chapters:
                     writer.set_chapters(chapters)
                 writer.close()
+            Interrupts().clear()
         except PacketExportUnavailable as error:
             writer.abort()
             if Interrupts().clear():
@@ -933,10 +992,12 @@ class ConcatUtil:
                 room_reverb_stereo=room_reverb_stereo, voice_pans=voice_pans, voice_reverbs=voice_reverbs,
                 voice_volume_dbs=voice_volume_dbs, stereo_required=stereo_required, loudness=loudness,
                 make_chapters=make_chapters, container_metadata=container_metadata, _allow_packet_export=False,
+                _preparation_workers=_preparation_workers,
             )
         except AudioWriteError as e:
-            Interrupts().clear()
             writer.abort()
+            if Interrupts().clear():
+                return "Interrupted by user"
             return f"Error writing audio file: {e}"
         except BaseException:
             Interrupts().clear()
@@ -1022,14 +1083,20 @@ class ConcatUtil:
             aac_bitrate: str = AAC_BITRATE_DEFAULT,
             metadata: dict[str, str] | None = None,
             sample_rate: int = APP_SAMPLE_RATE,
+            *,
+            aac_workers: int = 1,
+            cancel_check: Callable[[], bool] | None = None,
     ) -> AudioWriter:
         """
         Opens the streaming writer for dest_path (AAC for AAC_SUFFIXES, else FLAC).
         Stereo input is interleaved (n, 2) data.
         """
-        return audio_writers.open_writer(
-            dest_path, sample_rate, channels, aac_bitrate=aac_bitrate, metadata=metadata,
-        )
+        if aac_workers > 1:
+            return audio_writers.open_writer(
+                dest_path, sample_rate, channels, aac_bitrate=aac_bitrate, metadata=metadata,
+                aac_workers=aac_workers, cancel_check=cancel_check,
+            )
+        return audio_writers.open_writer(dest_path, sample_rate, channels, aac_bitrate=aac_bitrate, metadata=metadata)
 
     @staticmethod
     def auto_concat_after_generation(state: State) -> None:

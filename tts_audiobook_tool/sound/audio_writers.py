@@ -21,10 +21,13 @@ still has to abort it; using the writer as a context manager does that.
 from __future__ import annotations
 
 import os
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import NoReturn, Sequence
+from threading import Event
+from typing import Callable, NoReturn, Sequence
 
 import numpy as np
 from numpy import ndarray
@@ -326,6 +329,214 @@ class AacWriter(AudioWriter):
             pass
 
 
+_AAC_FRAME = 1024
+_AAC_GUARD_FRAMES = 3
+
+
+class _AacGroupEncoder:
+    """One native AAC-LC encoder positioned on the output's absolute sample grid."""
+
+    def __init__(self, writer: ParallelAacWriter, start: int) -> None:
+        import av
+
+        self._layout = writer._layout
+        self._rate = writer.sample_rate
+        self._time_base = Fraction(1, self._rate)
+        self._position = start
+        self._start = start
+        self._first = True
+        self._stopping = writer._stopping
+        self._encoder = av.CodecContext.create("aac", "w")
+        self._encoder.sample_rate = self._rate
+        self._encoder.layout = self._layout
+        self._encoder.format = "fltp"
+        self._encoder.time_base = self._time_base
+        self._encoder.bit_rate = writer._group_bitrate
+        self._encoder.flags |= av.codec.context.Flags.global_header
+        self._encoder.open()
+        if self._encoder.extradata != writer._config or self._encoder.frame_size != _AAC_FRAME:
+            raise AudioWriteError("AAC encoder configuration changed during export")
+
+    def encode(self, samples: ndarray):
+        import av
+
+        for offset in range(0, len(samples), AacWriter.MAX_FRAME_SAMPLES):
+            if self._stopping.is_set():
+                raise AudioWriteError("Interrupted by user")
+            data = samples[offset:offset + AacWriter.MAX_FRAME_SAMPLES]
+            frame = av.AudioFrame.from_ndarray(AacWriter.to_planar(data), format="fltp", layout=self._layout)
+            frame.pts = self._position
+            frame.time_base = self._time_base
+            frame.sample_rate = self._rate
+            self._position += len(data)
+            yield from self._media_packets(self._encoder.encode(frame))
+
+    def finish(self):
+        packets = self._encoder.encode(None)
+        if not packets or packets[-1].pts + packets[-1].duration != self._position:
+            raise AudioWriteError("AAC encoder returned an unexpected end timestamp")
+        return self._media_packets(packets)
+
+    def _media_packets(self, packets):
+        if self._first and packets:
+            self._first = False
+            if packets[0].pts != self._start - _AAC_FRAME:
+                raise AudioWriteError("AAC encoder returned an unexpected priming timestamp")
+            # MP4 accounts for the initial priming packet in its edit list.
+            # Every interior encoder starts within a verified run of zeros.
+            if self._start:
+                return packets[1:]
+        return packets
+
+
+class ParallelAacWriter(AacWriter):
+    """Encode ordered PCM groups in parallel, joining only inside digital silence.
+
+    A cut is on the original 1024-sample grid and has three *whole* all-zero
+    frames on both sides, on every channel. This allows MDCT overlap and
+    encoder lookahead to settle. No silence is added, removed or shifted.
+    Audio without a safe cut streams through one encoder until a cut appears.
+    Only the caller muxes packets and finalizes the single MP4 track.
+    """
+
+    TARGET_SECONDS = 25
+    BUFFER_SECONDS = 60
+
+    def __init__(self, dest_path: str, sample_rate: int, channels: int, bitrate: str,
+                 metadata: dict[str, str] | None, workers: int,
+                 cancel_check: Callable[[], bool] | None = None) -> None:
+        super().__init__(dest_path, sample_rate, channels, bitrate, metadata)
+        self._cancel_check = cancel_check
+        self._stopping = Event()
+        self._workers = min(4, max(1, workers))
+        from tts_audiobook_tool.assembly_resources import initialize_assembly_worker
+
+        self._pool = ThreadPoolExecutor(self._workers, thread_name_prefix="audiobook-aac",
+                                        initializer=initialize_assembly_worker)
+        self._pending: deque[Future] = deque()
+        self._serial: _AacGroupEncoder | None = None
+        self._start = 0
+        self._size = 0
+        self._searched = 0
+        try:
+            self._group_bitrate = aac_bit_rate(bitrate)
+            self._stream.codec_context.open()
+            self._config = self._stream.codec_context.extradata
+            self._capacity = max(8, sample_rate * self.BUFFER_SECONDS // _AAC_FRAME) * _AAC_FRAME
+            self._buffer = np.empty((self._capacity, channels), dtype=np.float32)
+        except Exception as error:
+            self._fail("initialize", error)
+
+    def _check_cancel(self) -> None:
+        if self._cancel_check is not None and self._cancel_check():
+            self._stopping.set()
+            raise AudioWriteError("Interrupted by user")
+
+    def _cut(self) -> int:
+        # Revisit the last five frames in case a run straddled two writes.
+        guard = _AAC_GUARD_FRAMES
+        minimum = 0 if self._serial else self.TARGET_SECONDS * self.sample_rate // _AAC_FRAME
+        first = max(0, minimum - guard, self._searched - 2 * guard + 1)
+        stop = self._size // _AAC_FRAME
+        if stop - first < 2 * guard:
+            return 0
+        self._searched = stop
+        frames = self._buffer[first * _AAC_FRAME:stop * _AAC_FRAME].reshape(-1, _AAC_FRAME, self.channels)
+        silent = ~np.any(frames, axis=(1, 2))
+        count = len(silent) - 2 * guard + 1
+        runs = silent[:count].copy()
+        for offset in range(1, 2 * guard):
+            runs &= silent[offset:offset + count]
+        return (first + int(runs.argmax()) + guard) * _AAC_FRAME if runs.any() else 0
+
+    def _encode_group(self, data: ndarray, start: int):
+        encoder = _AacGroupEncoder(self, start)
+        packets = list(encoder.encode(data))
+        packets.extend(encoder.finish())
+        return packets
+
+    def _mux(self, packets) -> None:
+        for packet in packets:
+            packet.stream = self._stream
+            self._container.mux(packet)
+
+    def _drain_one(self) -> None:
+        future = self._pending[0]
+        while not future.done():
+            self._check_cancel()
+            try:
+                future.result(timeout=0.1)
+            except TimeoutError:
+                pass
+        self._check_cancel()
+        self._mux(future.result())
+        self._pending.popleft()
+
+    def _consume(self, count: int, *, finish: bool) -> None:
+        data = self._buffer[:count]
+        if not finish and self._serial is None:
+            # No suitable silence within one buffer. Start emitting the
+            # continuous run before accepting more PCM, keeping memory bounded.
+            while self._pending:
+                self._drain_one()
+            self._serial = _AacGroupEncoder(self, self._start)
+        if self._serial is not None:
+            for offset in range(0, count, self.MAX_FRAME_SAMPLES):
+                self._check_cancel()
+                self._mux(self._serial.encode(data[offset:offset + self.MAX_FRAME_SAMPLES]))
+            if finish:
+                self._mux(self._serial.finish())
+                self._serial = None
+            next_buffer = self._buffer
+        else:
+            if len(self._pending) >= self._workers:
+                self._drain_one()
+            self._pending.append(self._pool.submit(self._encode_group, data, self._start))
+            next_buffer = np.empty_like(self._buffer)
+        remaining = self._size - count
+        next_buffer[:remaining] = self._buffer[count:self._size]
+        self._buffer = next_buffer
+        self._size = remaining
+        self._start += count
+        self._searched = 0
+
+    def _write(self, samples: ndarray) -> None:
+        offset = 0
+        while offset < len(samples):
+            self._check_cancel()
+            n = min(len(samples) - offset, self._capacity - self._size, self.MAX_FRAME_SAMPLES)
+            self._buffer[self._size:self._size + n] = samples[offset:offset + n]
+            self._size += n
+            offset += n
+            cut = self._cut()
+            if cut:
+                self._consume(cut, finish=True)
+            elif self._size == self._capacity:
+                self._consume(self._capacity - 2 * _AAC_GUARD_FRAMES * _AAC_FRAME, finish=False)
+
+    def _finalize(self) -> None:
+        try:
+            self._check_cancel()
+            if self._size:
+                self._consume(self._size, finish=True)
+            while self._pending:
+                self._drain_one()
+            self._pool.shutdown()
+            if self._chapters:
+                set_mp4_chapters(self._container, self._chapters, self.sample_rate)
+            self._container.close()
+            self._check_cancel()
+        finally:
+            self._file.close()
+
+    def _release(self) -> None:
+        self._stopping.set()
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        self._pending.clear()
+        self._serial = None
+        super()._release()
+
+
 class _DiscardableFile:
     """
     The binary file an AacWriter hands to PyAV. `discard()` closes the real
@@ -389,6 +600,9 @@ def open_writer(
         channels: int,
         aac_bitrate: str = AAC_BITRATE_DEFAULT,
         metadata: dict[str, str] | None = None,
+        *,
+        aac_workers: int = 1,
+        cancel_check: Callable[[], bool] | None = None,
 ) -> AudioWriter:
     """
     AacWriter for AAC_SUFFIXES file names, else FlacWriter (".flac").
@@ -396,6 +610,8 @@ def open_writer(
     """
     suffix = Path(dest_path).suffix.lower()
     if suffix in AAC_SUFFIXES:
+        if aac_workers > 1:
+            return ParallelAacWriter(dest_path, sample_rate, channels, aac_bitrate, metadata, aac_workers, cancel_check)
         return AacWriter(dest_path, sample_rate, channels, bitrate=aac_bitrate, metadata=metadata)
     if suffix == ".flac":
         return FlacWriter(dest_path, sample_rate, channels)
