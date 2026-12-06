@@ -15,7 +15,7 @@ from ebooklib import epub
 import requests
 
 from tts_audiobook_tool import web_backend, web_dialogue
-from tts_audiobook_tool.app_types import Book, BookSection
+from tts_audiobook_tool.app_types import Book, BookSection, SttConfig
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
 from tts_audiobook_tool.l import L
 from tts_audiobook_tool.speaker_assign.attribution import AttributionsFile, RangeAttribution, UtteranceAttribution
@@ -230,15 +230,17 @@ class TestWebBackend(unittest.TestCase):
 
     def test_request_settings_only_send_credentials_to_https_or_loopback(self):
         settings = web_backend._request_settings
-        for endpoint, key in (
-            ("https://service.example.invalid/chat", KEY),
-            ("http://[::1]:11434/chat", KEY),
-            ("http://localhost:11434/chat", KEY),
-            ("http://service.example.invalid:11434/chat", ""),
-        ):
-            with self.subTest(endpoint=endpoint):
-                secret, prefs = settings(key, "local-model", "", endpoint, "{}")
-                self.assertEqual((secret, prefs.llm_url), (key, endpoint))
+        with patch.object(SttConfig, "get_default") as speech_default:
+            for endpoint, key in (
+                ("https://service.example.invalid/chat", KEY),
+                ("http://[::1]:11434/chat", KEY),
+                ("http://localhost:11434/chat", KEY),
+                ("http://service.example.invalid:11434/chat", ""),
+            ):
+                with self.subTest(endpoint=endpoint):
+                    secret, prefs = settings(key, "local-model", "", endpoint, "{}")
+                    self.assertEqual((secret, prefs.llm_url), (key, endpoint))
+            speech_default.assert_not_called()
 
         for endpoint, message in (
             ("http://service.example.invalid/chat", "HTTPS"),

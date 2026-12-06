@@ -23,7 +23,7 @@ from tts_audiobook_tool import web_analysis_recovery as recovery
 from tts_audiobook_tool.web_analysis_queue import ChunkAnalysisRequest, run_analysis_requests
 from tts_audiobook_tool.web_analysis_rate_limit import RequestRateLimiter, retry_after_seconds
 from tts_audiobook_tool.web_api_keys import StoredApiKeyError, validate_api_endpoint
-from tts_audiobook_tool.app_types import Book
+from tts_audiobook_tool.app_types import Book, SttConfig
 from tts_audiobook_tool.app_types.delivery_cue import DeliveryCue
 from tts_audiobook_tool.app_support.JsonSaveUtil import JsonArtifactType, JsonSaveUtil
 from tts_audiobook_tool.constants import MAX_WORDS_PER_SEGMENT_DEFAULT
@@ -1005,6 +1005,8 @@ def _request_settings(api_key: str, model: str, effort: str, endpoint: str, sett
     if effort:
         extra_params.setdefault("reasoning_effort", effort)
     return api_key, Prefs(
+        # LLM requests only use the remote settings. Skip the local speech hardware probe.
+        stt_config=SttConfig.CPU_INT8FLOAT32,
         llm_url=endpoint,
         llm_model=model,
         llm_speaker_assign_extra_params=extra_params,
