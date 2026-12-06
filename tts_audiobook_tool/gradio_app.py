@@ -256,299 +256,298 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             )
             gr.Markdown(f"# {TITLE}", elem_id="app-heading")
 
-        with gr.Row(equal_height=False, elem_id="studio-workspace"):
-            with gr.Column(scale=1, min_width=275, elem_id="voice-settings", elem_classes="studio-card"):
-                voice_panel = VoicePanel()
+        with gr.Column(elem_id="studio-workspace", min_width=0):
+            with gr.Tabs(elem_id="studio-tabs"):
+                with gr.Tab("Audiobook"):
+                    with gr.Column(elem_classes="studio-card"):
+                        gr.Markdown("## Book", elem_classes="studio-card-heading")
+                        with gr.Row(equal_height=False, elem_classes="studio-book-sources"):
+                            with gr.Column(scale=3, min_width=250):
+                                text_import = TextImportPanel()
+                            with gr.Column(scale=2, min_width=240, elem_classes="studio-projects"):
+                                saved_projects = gr.Dropdown(
+                                    label="Saved project", choices=[], interactive=True,
+                                )
+                                open_project = gr.Button("Open project", interactive=False)
+                                with gr.Accordion("Manage projects", open=False):
+                                    with gr.Row(visible=False) as console_projects_row:
+                                        console_projects = gr.Dropdown(
+                                            label="Console project", choices=[], interactive=True, scale=3
+                                        )
+                                        copy_console = gr.Button("Copy from console")
+                                        import_console_voices = gr.Button("Import console voices")
+                                    with gr.Row():
+                                        project_name = gr.Textbox(label="New project name", scale=3)
+                                        save_new = gr.Button("Save new project", interactive=False)
+                                    save_changes = gr.Button("Save changes", interactive=False)
+                                    open_folder = gr.Button("Open current project folder", size="sm")
+                                    with gr.Accordion("Create project from ABR settings", open=False):
+                                        abr_file = gr.File(label="ABR audiobook", file_types=[".flac", ".m4a", ".m4b"])
+                                        create_abr = gr.Button("Create project from ABR")
+                                project_status = gr.Textbox(label="Project status", interactive=False, visible=False)
+                        with gr.Accordion("Continue from a recording", open=False) as continuation_panel:
+                            gr.Markdown("Use Upload document above to select the exact original book file.")
+                            with gr.Row():
+                                continuation_series = gr.Dropdown(label="Recorded series", choices=[], interactive=True)
+                                preview_continuation = gr.Button("Preview continuation")
+                            continuation_preview = gr.State(None)
+                            with gr.Group(visible=False) as continuation_details:
+                                continuation_position = gr.Markdown()
+                                last_spoken = gr.Textbox(label="Last matched passage", interactive=False, lines=2)
+                                first_unread = gr.Textbox(label="Proposed unread start", interactive=False, lines=2)
+                                confirm_continuation = gr.Button("Open as a new continuation book", variant="primary")
+                            continuation_status = gr.Textbox(label="Continuation status", interactive=False, visible=False)
+                        summary = gr.Textbox(
+                            label="Book summary", interactive=False, lines=3, max_lines=8, visible=False
+                        )
 
-            with gr.Column(scale=3, min_width=320, elem_id="studio-main"):
-                with gr.Tabs(elem_id="studio-tabs"):
-                    with gr.Tab("Audiobook"):
-                        with gr.Column(elem_classes="studio-card"):
-                            gr.Markdown("## Book", elem_classes="studio-card-heading")
-                            with gr.Row(equal_height=False, elem_classes="studio-book-sources"):
-                                with gr.Column(scale=3, min_width=250):
-                                    text_import = TextImportPanel()
-                                with gr.Column(scale=2, min_width=240, elem_classes="studio-projects"):
-                                    saved_projects = gr.Dropdown(
-                                        label="Saved project", choices=[], interactive=True,
-                                    )
-                                    open_project = gr.Button("Open project", interactive=False)
-                                    with gr.Accordion("Manage projects", open=False):
-                                        with gr.Row(visible=False) as console_projects_row:
-                                            console_projects = gr.Dropdown(
-                                                label="Console project", choices=[], interactive=True, scale=3
-                                            )
-                                            copy_console = gr.Button("Copy from console")
-                                            import_console_voices = gr.Button("Import console voices")
-                                        with gr.Row():
-                                            project_name = gr.Textbox(label="New project name", scale=3)
-                                            save_new = gr.Button("Save new project", interactive=False)
-                                        save_changes = gr.Button("Save changes", interactive=False)
-                                        open_folder = gr.Button("Open current project folder", size="sm")
-                                        with gr.Accordion("Create project from ABR settings", open=False):
-                                            abr_file = gr.File(label="ABR audiobook", file_types=[".flac", ".m4a", ".m4b"])
-                                            create_abr = gr.Button("Create project from ABR")
-                                    project_status = gr.Textbox(label="Project status", interactive=False, visible=False)
-                            with gr.Accordion("Continue from a recording", open=False) as continuation_panel:
-                                gr.Markdown("Use Upload document above to select the exact original book file.")
-                                with gr.Row():
-                                    continuation_series = gr.Dropdown(label="Recorded series", choices=[], interactive=True)
-                                    preview_continuation = gr.Button("Preview continuation")
-                                continuation_preview = gr.State(None)
-                                with gr.Group(visible=False) as continuation_details:
-                                    continuation_position = gr.Markdown()
-                                    last_spoken = gr.Textbox(label="Last matched passage", interactive=False, lines=2)
-                                    first_unread = gr.Textbox(label="Proposed unread start", interactive=False, lines=2)
-                                    confirm_continuation = gr.Button("Open as a new continuation book", variant="primary")
-                                continuation_status = gr.Textbox(label="Continuation status", interactive=False, visible=False)
-                            summary = gr.Textbox(
-                                label="Book summary", interactive=False, lines=3, max_lines=8, visible=False
+                    with gr.Row(equal_height=False, elem_classes="studio-production"):
+                        with gr.Column(scale=1, min_width=260, elem_classes="studio-card"):
+                            gr.Markdown("## Character analysis", elem_classes="studio-card-heading")
+                            analyze = gr.Button("Analyze book", interactive=False)
+                            analysis_status = gr.Textbox(
+                                label="Analysis status", interactive=False, visible=False,
                             )
-
-                        with gr.Row(equal_height=False, elem_classes="studio-production"):
-                            with gr.Column(scale=1, min_width=260, elem_classes="studio-card"):
-                                gr.Markdown("## Character analysis", elem_classes="studio-card-heading")
-                                analyze = gr.Button("Analyze book", interactive=False)
-                                analysis_status = gr.Textbox(
-                                    label="Analysis status", interactive=False, visible=False,
+                            analysis_progress = gr.HTML(visible=False)
+                            key_status = gr.Markdown(saved_key_status(DEFAULT_LLM_ENDPOINT), elem_id="llm-key-status")
+                            with gr.Accordion("Analysis settings", open=False):
+                                use_local_qwen = gr.Checkbox(
+                                    label="Use local Qwen3.8-27B for book analysis", value=False,
+                                    info="Downloads the Hugging Face UD-Q5_K_M model through local Ollama on first use "
+                                         "(about 21 GB). Starts at 16,384 tokens and retries larger chunks at 40,960. "
+                                         "Leave unchecked to use the configured LLM.",
                                 )
-                                analysis_progress = gr.HTML(visible=False)
-                                key_status = gr.Markdown(saved_key_status(DEFAULT_LLM_ENDPOINT), elem_id="llm-key-status")
-                                with gr.Accordion("Analysis settings", open=False):
-                                    use_local_qwen = gr.Checkbox(
-                                        label="Use local Qwen3.8-27B for book analysis", value=False,
-                                        info="Downloads the Hugging Face UD-Q5_K_M model through local Ollama on first use "
-                                             "(about 21 GB). Starts at 16,384 tokens and retries larger chunks at 40,960. "
-                                             "Leave unchecked to use the configured LLM.",
-                                    )
-                                    local_thinking = gr.Dropdown(
-                                        [("Medium", "medium"), ("Off", "off")], value=DEFAULT_LOCAL_THINKING,
-                                        label="Local Qwen thinking", interactive=True, visible=False,
-                                    )
-                                    with gr.Row():
-                                        api_key = gr.Textbox(
-                                            label="LLM API key", type="password", scale=3,
-                                            html_attributes=gr.InputHTMLAttributes(autocomplete="off"),
-                                        )
-                                        save_key = gr.Button("Save key", size="sm")
-                                        forget_key = gr.Button("Forget saved key", size="sm")
-                                    with gr.Row():
-                                        llm_model = gr.Textbox(value=DEFAULT_OPENAI_MODEL, label="LLM model")
-                                        effort = gr.Dropdown(
-                                            REASONING_EFFORTS, value=DEFAULT_REASONING_EFFORT, label="Reasoning effort",
-                                            info="Available levels vary by model.", interactive=True,
-                                        )
-                                    request_concurrency = gr.Slider(
-                                        1, MAX_ANALYSIS_REQUESTS, step=1, precision=0, value=MAX_ANALYSIS_REQUESTS,
-                                        label="Concurrent remote analysis requests",
-                                        info="Identifies speakers in order and overlaps delivery cues. Choose 1 for a single combined request per chunk.",
-                                    )
-                                    with gr.Accordion("LLM endpoint and request settings", open=False):
-                                        llm_endpoint = gr.Textbox(value=DEFAULT_LLM_ENDPOINT, label="Chat completions URL")
-                                        llm_extra_params = gr.Textbox(
-                                            label="Extra parameters for book analysis (JSON)", lines=3,
-                                        )
-                                    character_voices = gr.Checkbox(
-                                        label="Use subtle Breeze direction for unassigned characters", value=False,
-                                        info="Use the narrator voice as the starting point in local Breeze TTS 2. "
-                                             "Book analysis identifies gender when supported by the text and may suggest a slight "
-                                             "change in tone or pace. Your voice assignments take precedence.",
-                                    )
-                                    analyze_performance_cues = gr.Checkbox(
-                                        label="Ask the LLM for dialogue performance cues", value=True,
-                                        info="Propose delivery directions and vocal events for local Breeze TTS 2.",
-                                    )
-                                with gr.Row():
-                                    series_scope = gr.Dropdown(
-                                        label="Voice library scope", choices=voice_scope_choices(),
-                                        value=DEFAULT_VOICE_SCOPE, min_width=147, interactive=True,
-                                    )
-                                    apply_series = gr.Button(
-                                        "Apply series cast", interactive=False, min_width=120,
-                                    )
-                                series_status = gr.Textbox(
-                                    label="Series cast results", lines=2, max_lines=8, interactive=False, visible=False,
-                                )
-                                cast_role = gr.Dropdown(
-                                    label="Role to cast", choices=[], interactive=True, visible=False,
-                                    info="Default voices apply to matching dialogue without a line or character assignment.",
-                                )
-                                with gr.Group(visible=False) as cast_editor:
-                                    cast_mode = gr.Radio(
-                                        [("Saved voice", "saved"), ("Use narrator voice", "narrator"),
-                                         ("Custom voice", "custom"), ("Automatic", "auto")],
-                                        value="saved", label="Voice source", interactive=True,
-                                    )
-                                    cast_library_voice = gr.Dropdown(label="Choose a saved voice", choices=[], interactive=True)
-                                    cast_status = gr.Textbox(label="Casting status", interactive=False, visible=False)
-                                    with gr.Accordion("Character reference and transcript", open=True, visible=False) as cast_details:
-                                        cast_reference = gr.Audio(
-                                            sources=["upload", "microphone"], type="filepath", editable=False,
-                                            label="Character reference audio", buttons=[],
-                                        )
-                                        cast_transcript = gr.Textbox(
-                                            label="Character reference transcript", lines=2, interactive=True,
-                                        )
-                                        cast_transcription_status = gr.Textbox(
-                                            label="Character transcription status", interactive=False, visible=False,
-                                        )
-                                        transcribe_cast = gr.Button("Retry character transcription", size="sm")
-                                        cast_instructions = gr.Textbox(label="Default delivery instructions", lines=2)
-                                    save_cast = gr.Button("Save assignment")
-                                    cast_draft = gr.State(RenderVoice())
-                                    cast_draft_role = gr.State(None)
-                                cast_language = gr.Textbox(value="en", visible=False)
-
-                            with gr.Column(
-                                scale=1, min_width=275, elem_id="studio-audiobook-generation", elem_classes="studio-card",
-                            ):
-                                gr.Markdown("## Audiobook generation", elem_classes="studio-card-heading")
-                                runpod_panel = RunpodPanel()
-                                book_model = gr.Dropdown(
-                                    choices=model_choices, value=default_model, label="Speech model", interactive=True,
-                                    elem_classes="studio-local-render",
+                                local_thinking = gr.Dropdown(
+                                    [("Medium", "medium"), ("Off", "off")], value=DEFAULT_LOCAL_THINKING,
+                                    label="Local Qwen thinking", interactive=True, visible=False,
                                 )
                                 with gr.Row():
-                                    generate_book = gr.Button(
-                                        "Generate or resume audiobook", variant="primary", interactive=False, scale=3, min_width=164,
+                                    api_key = gr.Textbox(
+                                        label="LLM API key", type="password", scale=3,
+                                        html_attributes=gr.InputHTMLAttributes(autocomplete="off"),
                                     )
-                                    stop_book = gr.Button(
-                                        "Stop generation", variant="stop", interactive=False, scale=1, min_width=120,
+                                    save_key = gr.Button("Save key", size="sm")
+                                    forget_key = gr.Button("Forget saved key", size="sm")
+                                with gr.Row():
+                                    llm_model = gr.Textbox(value=DEFAULT_OPENAI_MODEL, label="LLM model")
+                                    effort = gr.Dropdown(
+                                        REASONING_EFFORTS, value=DEFAULT_REASONING_EFFORT, label="Reasoning effort",
+                                        info="Available levels vary by model.", interactive=True,
                                     )
-                                book_progress = gr.HTML(visible=False)
-                                book_status = gr.Textbox(label="Audiobook status", interactive=False, visible=False)
-                                audiobook = gr.DownloadButton("Download M4B", visible=False, size="md")
-                                with gr.Accordion("Generation settings", open=False):
-                                    use_performance_cues = gr.Checkbox(
-                                        label="Use saved Breeze performance cues", value=True,
-                                        info="For Breeze TTS 2 generation and local realtime playback.",
+                                request_concurrency = gr.Slider(
+                                    1, MAX_ANALYSIS_REQUESTS, step=1, precision=0, value=MAX_ANALYSIS_REQUESTS,
+                                    label="Concurrent remote analysis requests",
+                                    info="Identifies speakers in order and overlaps delivery cues. Choose 1 for a single combined request per chunk.",
+                                )
+                                with gr.Accordion("LLM endpoint and request settings", open=False):
+                                    llm_endpoint = gr.Textbox(value=DEFAULT_LLM_ENDPOINT, label="Chat completions URL")
+                                    llm_extra_params = gr.Textbox(
+                                        label="Extra parameters for book analysis (JSON)", lines=3,
                                     )
-                                    validate_audio = gr.Checkbox(value=True, label="Validate audio with Whisper")
-                                    with gr.Row():
-                                        validation_strictness = gr.Dropdown(
-                                            choices=[("Recommended", ""), *((item.label, item.id) for item in Strictness)],
-                                            value="", label="Validation tolerance", interactive=True,
-                                        )
-                                        max_retries = gr.Number(
-                                            value=PROJECT_MAX_RETRIES_DEFAULT, precision=0, minimum=PROJECT_MAX_RETRIES_MIN,
-                                            maximum=PROJECT_MAX_RETRIES_MAX, label="Maximum retries",
-                                        )
-                                        batch_size = gr.Number(
-                                            value=PROJECT_BATCH_SIZE_DEFAULT, precision=0, minimum=1,
-                                            maximum=PROJECT_BATCH_SIZE_MAX, label="Batch size",
-                                        )
-                                    use_recommended_batch = gr.Button(
-                                        "Use recommended batch size", size="sm", elem_classes="studio-local-render",
+                                character_voices = gr.Checkbox(
+                                    label="Use subtle Breeze direction for unassigned characters", value=False,
+                                    info="Use the narrator voice as the starting point in local Breeze TTS 2. "
+                                         "Book analysis identifies gender when supported by the text and may suggest a slight "
+                                         "change in tone or pace. Your voice assignments take precedence.",
+                                )
+                                analyze_performance_cues = gr.Checkbox(
+                                    label="Ask the LLM for dialogue performance cues", value=True,
+                                    info="Propose delivery directions and vocal events for local Breeze TTS 2.",
+                                )
+                            with gr.Row():
+                                series_scope = gr.Dropdown(
+                                    label="Voice library scope", choices=voice_scope_choices(),
+                                    value=DEFAULT_VOICE_SCOPE, min_width=147, interactive=True,
+                                )
+                                apply_series = gr.Button(
+                                    "Apply series cast", interactive=False, min_width=120,
+                                )
+                            series_status = gr.Textbox(
+                                label="Series cast results", lines=2, max_lines=8, interactive=False, visible=False,
+                            )
+                            cast_role = gr.Dropdown(
+                                label="Role to cast", choices=[], interactive=True, visible=False,
+                                info="Default voices apply to matching dialogue without a line or character assignment.",
+                            )
+                            with gr.Group(visible=False) as cast_editor:
+                                cast_mode = gr.Radio(
+                                    [("Saved voice", "saved"), ("Use narrator voice", "narrator"),
+                                     ("Custom voice", "custom"), ("Automatic", "auto")],
+                                    value="saved", label="Voice source", interactive=True,
+                                )
+                                cast_library_voice = gr.Dropdown(label="Choose a saved voice", choices=[], interactive=True)
+                                cast_status = gr.Textbox(label="Casting status", interactive=False, visible=False)
+                                with gr.Accordion("Character reference and transcript", open=True, visible=False) as cast_details:
+                                    cast_reference = gr.Audio(
+                                        sources=["upload", "microphone"], type="filepath", editable=False,
+                                        label="Character reference audio", buttons=[],
                                     )
-                                    auto_concat = gr.Checkbox(value=True, label="Export M4B when all lines are ready")
-                                    with gr.Row():
-                                        first_line = gr.Number(value=1, precision=0, minimum=1, label="First line")
-                                        last_line = gr.Number(
-                                            value=None, precision=0, minimum=1, label="Last line", info="Blank for end of book.",
-                                        )
-                                    regenerate_lines = gr.Checkbox(value=False, label="Generate new takes for this range")
+                                    cast_transcript = gr.Textbox(
+                                        label="Character reference transcript", lines=2, interactive=True,
+                                    )
+                                    cast_transcription_status = gr.Textbox(
+                                        label="Character transcription status", interactive=False, visible=False,
+                                    )
+                                    transcribe_cast = gr.Button("Retry character transcription", size="sm")
+                                    cast_instructions = gr.Textbox(label="Default delivery instructions", lines=2)
+                                save_cast = gr.Button("Save assignment")
+                                cast_draft = gr.State(RenderVoice())
+                                cast_draft_role = gr.State(None)
+                            cast_language = gr.Textbox(value="en", visible=False)
 
-                        with gr.Column(elem_id="studio-tools"):
-                            section_text = SectionTextPanel(text_import.document)
-                            characters = gr.Dataframe(
-                                label="Identified characters",
-                                headers=["Character", "Voice direction"], datatype="str",
-                                column_widths=["55%", "45%"],
+                        with gr.Column(
+                            scale=1, min_width=275, elem_id="studio-audiobook-generation", elem_classes="studio-card",
+                        ):
+                            gr.Markdown("## Audiobook generation", elem_classes="studio-card-heading")
+                            runpod_panel = RunpodPanel()
+                            book_model = gr.Dropdown(
+                                choices=model_choices, value=default_model, label="Speech model", interactive=True,
+                                elem_classes="studio-local-render",
+                            )
+                            with gr.Row():
+                                generate_book = gr.Button(
+                                    "Generate or resume audiobook", variant="primary", interactive=False, scale=3, min_width=164,
+                                )
+                                stop_book = gr.Button(
+                                    "Stop generation", variant="stop", interactive=False, scale=1, min_width=120,
+                                )
+                            book_progress = gr.HTML(visible=False)
+                            book_status = gr.Textbox(label="Audiobook status", interactive=False, visible=False)
+                            audiobook = gr.DownloadButton("Download M4B", visible=False, size="md")
+                            with gr.Accordion("Generation settings", open=False):
+                                use_performance_cues = gr.Checkbox(
+                                    label="Use saved Breeze performance cues", value=True,
+                                    info="For Breeze TTS 2 generation and local realtime playback.",
+                                )
+                                validate_audio = gr.Checkbox(value=True, label="Validate audio with Whisper")
+                                with gr.Row():
+                                    validation_strictness = gr.Dropdown(
+                                        choices=[("Recommended", ""), *((item.label, item.id) for item in Strictness)],
+                                        value="", label="Validation tolerance", interactive=True,
+                                    )
+                                    max_retries = gr.Number(
+                                        value=PROJECT_MAX_RETRIES_DEFAULT, precision=0, minimum=PROJECT_MAX_RETRIES_MIN,
+                                        maximum=PROJECT_MAX_RETRIES_MAX, label="Maximum retries",
+                                    )
+                                    batch_size = gr.Number(
+                                        value=PROJECT_BATCH_SIZE_DEFAULT, precision=0, minimum=1,
+                                        maximum=PROJECT_BATCH_SIZE_MAX, label="Batch size",
+                                    )
+                                use_recommended_batch = gr.Button(
+                                    "Use recommended batch size", size="sm", elem_classes="studio-local-render",
+                                )
+                                auto_concat = gr.Checkbox(value=True, label="Export M4B when all lines are ready")
+                                with gr.Row():
+                                    first_line = gr.Number(value=1, precision=0, minimum=1, label="First line")
+                                    last_line = gr.Number(
+                                        value=None, precision=0, minimum=1, label="Last line", info="Blank for end of book.",
+                                    )
+                                regenerate_lines = gr.Checkbox(value=False, label="Generate new takes for this range")
+
+                    with gr.Column(elem_id="studio-tools"):
+                        section_text = SectionTextPanel(text_import.document)
+                        characters = gr.Dataframe(
+                            label="Identified characters",
+                            headers=["Character", "Voice direction"], datatype="str",
+                            column_widths=["55%", "45%"],
+                            interactive=False,
+                            wrap=True,
+                            max_height=340,
+                            visible=False,
+                        )
+                        with gr.Accordion("Merge characters", open=False, visible=False) as merge_panel:
+                            duplicate_suggestion = gr.Dropdown(
+                                label="Possible duplicates", choices=[], interactive=True, visible=False,
+                            )
+                            with gr.Row():
+                                keep_character = gr.Dropdown(
+                                    label="Character to keep", choices=[], interactive=True,
+                                    info="Keep this character's voice.",
+                                )
+                                remove_character = gr.Dropdown(
+                                    label="Character to merge into it", choices=[], interactive=True,
+                                )
+                            merge_preview = gr.Textbox(label="Merge summary", interactive=False, visible=False)
+                            with gr.Row():
+                                preview_merge = gr.Button("Review merge", size="sm")
+                                confirm_merge = gr.Button("Confirm merge", size="sm", interactive=False)
+                            merge_draft = gr.State(None)
+                        with gr.Accordion("Review dialogue assignments", open=False, visible=False) as review_panel:
+                            review_section = gr.Dropdown(label="Book section", choices=[], interactive=True)
+                            review_lines = gr.Dataframe(
+                                headers=["Line", "Dialogue", "Speaker", "Uncertain", "Performance cues", "Voice direction"],
+                                datatype=["number", "str", "str", "bool", "str", "str"],
+                                column_widths=[75, "30%", "15%", 85, "20%", "20%"],
                                 interactive=False,
-                                wrap=True,
-                                max_height=340,
+                                max_height=360,
                                 visible=False,
                             )
-                            with gr.Accordion("Merge characters", open=False, visible=False) as merge_panel:
-                                duplicate_suggestion = gr.Dropdown(
-                                    label="Possible duplicates", choices=[], interactive=True, visible=False,
-                                )
-                                with gr.Row():
-                                    keep_character = gr.Dropdown(
-                                        label="Character to keep", choices=[], interactive=True,
-                                        info="Keep this character's voice.",
-                                    )
-                                    remove_character = gr.Dropdown(
-                                        label="Character to merge into it", choices=[], interactive=True,
-                                    )
-                                merge_preview = gr.Textbox(label="Merge summary", interactive=False, visible=False)
-                                with gr.Row():
-                                    preview_merge = gr.Button("Review merge", size="sm")
-                                    confirm_merge = gr.Button("Confirm merge", size="sm", interactive=False)
-                                merge_draft = gr.State(None)
-                            with gr.Accordion("Review dialogue assignments", open=False, visible=False) as review_panel:
-                                review_section = gr.Dropdown(label="Book section", choices=[], interactive=True)
-                                review_lines = gr.Dataframe(
-                                    headers=["Line", "Dialogue", "Speaker", "Uncertain", "Performance cues", "Voice direction"],
-                                    datatype=["number", "str", "str", "bool", "str", "str"],
-                                    column_widths=[75, "30%", "15%", 85, "20%", "20%"],
-                                    interactive=False,
-                                    max_height=360,
-                                    visible=False,
-                                )
-                                review_line = gr.Dropdown(
-                                    label="Dialogue line to correct", choices=[], interactive=True, visible=False
-                                )
-                                with gr.Row():
-                                    review_speaker = gr.Dropdown(
-                                        label="New speaker", choices=[], interactive=True, visible=False
-                                    )
-                                    save_speaker = gr.Button("Save correction", visible=False)
-                                review_status = gr.Textbox(label="Dialogue review status", interactive=False, visible=False)
-                                gr.Markdown("For a saved project, use **Save changes** to keep your corrections.")
-                            line_voice_panel = LineVoicePanel()
-                            create_book_output_panel(book, private_event=PRIVATE_EVENT)
-                            playback_panel = PlaybackPanel()
-
-                    with gr.Tab("Series Builder", elem_id="series-builder-tab"):
-                        series_samples = SeriesSamplePanel()
-
-                    with gr.Tab("Text Sample"):
-                        sample_text = gr.Textbox(
-                            label="Text to synthesize",
-                            placeholder="Enter a short passage to hear how it sounds.",
-                            lines=5,
-                        )
-                        sample_language = gr.Textbox(value="en", label="Sample language code")
-                        sample_models = gr.Dropdown(
-                            choices=model_choices,
-                            value=[default_model] if default_model else [],
-                            label="Speech models",
-                            info="Select one or more models to render the same passage.",
-                            multiselect=True,
-                            interactive=True,
-                        )
-                        with gr.Row():
-                            generate_samples = gr.Button(
-                                "Generate samples", variant="primary", interactive=bool(model_choices)
+                            review_line = gr.Dropdown(
+                                label="Dialogue line to correct", choices=[], interactive=True, visible=False
                             )
-                            stop_samples = gr.Button("Stop generation", variant="stop", interactive=False)
-                        sample_status = gr.Textbox(
-                            value=None if model_choices else "No installed speech models were found.",
-                            label="Sample status",
-                            interactive=False,
-                            visible=not model_choices,
+                            with gr.Row():
+                                review_speaker = gr.Dropdown(
+                                    label="New speaker", choices=[], interactive=True, visible=False
+                                )
+                                save_speaker = gr.Button("Save correction", visible=False)
+                            review_status = gr.Textbox(label="Dialogue review status", interactive=False, visible=False)
+                            gr.Markdown("For a saved project, use **Save changes** to keep your corrections.")
+                        line_voice_panel = LineVoicePanel()
+                        create_book_output_panel(book, private_event=PRIVATE_EVENT)
+                        playback_panel = PlaybackPanel()
+
+                with gr.Tab("Series Builder", elem_id="series-builder-tab"):
+                    series_samples = SeriesSamplePanel()
+
+                with gr.Tab("Voice Library", elem_id="voice-library-tab", render_children=True):
+                    voice_panel = VoicePanel()
+
+                with gr.Tab("Text Sample"):
+                    sample_text = gr.Textbox(
+                        label="Text to synthesize",
+                        placeholder="Enter a short passage to hear how it sounds.",
+                        lines=5,
+                    )
+                    sample_language = gr.Textbox(value="en", label="Sample language code")
+                    sample_models = gr.Dropdown(
+                        choices=model_choices,
+                        value=[default_model] if default_model else [],
+                        label="Speech models",
+                        info="Select one or more models to render the same passage.",
+                        multiselect=True,
+                        interactive=True,
+                    )
+                    with gr.Row():
+                        generate_samples = gr.Button(
+                            "Generate samples", variant="primary", interactive=bool(model_choices)
                         )
-                        with gr.Row(elem_id="sample-players"):
-                            sample_players = [
-                                gr.Audio(interactive=False, visible=False, buttons=["download"])
-                                for _ in model_labels.keys() | profile_ids
-                            ]
+                        stop_samples = gr.Button("Stop generation", variant="stop", interactive=False)
+                    sample_status = gr.Textbox(
+                        value=None if model_choices else "No installed speech models were found.",
+                        label="Sample status",
+                        interactive=False,
+                        visible=not model_choices,
+                    )
+                    with gr.Row(elem_id="sample-players"):
+                        sample_players = [
+                            gr.Audio(interactive=False, visible=False, buttons=["download"])
+                            for _ in model_labels.keys() | profile_ids
+                        ]
 
-                    with gr.Tab("Speech Models"):
-                        model_panel = ModelPanel(local_choices, default_model, model_settings, PRIVATE_EVENT)
-                        remote_panel = RemoteModelPanel()
-                    with gr.Tab("Voice Chat"):
-                        chat_panel = VoiceChatPanel(model_choices, default_model)
-                    with gr.Tab("Tools"):
-                        build_tools_panel(event_options=PRIVATE_EVENT)
-                    with gr.Tab("Settings"):
-                        runtime_panel = create_runtime_panel(book, private_event=PRIVATE_EVENT, app=app)
+                with gr.Tab("Speech Models"):
+                    model_panel = ModelPanel(local_choices, default_model, model_settings, PRIVATE_EVENT)
+                    remote_panel = RemoteModelPanel()
+                with gr.Tab("Voice Chat"):
+                    chat_panel = VoiceChatPanel(model_choices, default_model)
+                with gr.Tab("Tools"):
+                    build_tools_panel(event_options=PRIVATE_EVENT)
+                with gr.Tab("Settings"):
+                    runtime_panel = create_runtime_panel(book, private_event=PRIVATE_EVENT, app=app)
 
-                activity_panel.bind(
-                    app, book_progress, analysis_progress, book,
-                    download_outputs=[book_status, audiobook, stop_book], present_download=present_completed_download,
-                )
+            activity_panel.bind(
+                app, book_progress, analysis_progress, book,
+                download_outputs=[book_status, audiobook, stop_book], present_download=present_completed_download,
+            )
 
         voice_panel.bind(app, cast_library_voice, series_scope=series_scope, event_options=PRIVATE_EVENT)
         text_import.bind(event_options=PRIVATE_EVENT)

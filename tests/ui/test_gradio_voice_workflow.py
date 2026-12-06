@@ -29,6 +29,15 @@ from tts_audiobook_tool.web_models import ModelRunError
 from tts_audiobook_tool.web_render import RenderVoice
 
 
+@pytest.fixture(autouse=True)
+def isolate_studio_settings(tmp_path, monkeypatch):
+    """Keep studio preferences and saved service keys in a disposable home."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+
+
 class VoiceApp:
     """Send configured browser events through Gradio's real preprocessing and output handling."""
 
@@ -74,7 +83,6 @@ def test_book_document_upload_restores_project_and_draft_with_separate_paste_mod
     uploads.mkdir()
     document = uploads / "Manuscript.txt"
     document.write_text("Ada waited by the empty pier.", encoding="utf-8")
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("GRADIO_TEMP_DIR", str(uploads))
     token = "d" * 32
 
@@ -370,14 +378,10 @@ def test_live_console_and_overall_audio_speed_update_before_render_finishes(tmp_
     generate = ui.event("generate_audiobook")
     refresh = ui.event("refresh_activity")
     assert refresh.queue is False
-    workspace_row = next(
+    workspace = next(
         node for node in ui.app.config["layout"]["children"]
-        if any(
-            getattr(ui.app.blocks[child["id"]], "elem_id", None) == "voice-settings"
-            for child in node.get("children", [])
-        )
+        if getattr(ui.app.blocks[node["id"]], "elem_id", None) == "studio-workspace"
     )
-    _, workspace = workspace_row["children"]
     tabs, console_form, *_ = workspace["children"]
     console = refresh.outputs[0]
     assert isinstance(ui.app.blocks[tabs["id"]], gr.Tabs)
@@ -551,6 +555,32 @@ def test_analyze_retry_keeps_book_state_and_requests_only_missing_chunks(tmp_pat
         assert requested == ["first", "first", "second", "second"]
 
     asyncio.run(exercise())
+
+
+def test_voice_library_is_the_next_top_level_tab_after_series_builder():
+    app = gradio_app.build_app()
+
+    def descendants(node):
+        for child in node.get("children", []):
+            yield child["id"]
+            yield from descendants(child)
+
+    workspace = next(
+        node for node in app.config["layout"]["children"]
+        if getattr(app.blocks[node["id"]], "elem_id", None) == "studio-workspace"
+    )
+    tabs = workspace["children"][0]
+    assert isinstance(app.blocks[tabs["id"]], gr.Tabs)
+    tabs_by_label = [(app.blocks[node["id"]].label, node) for node in tabs["children"]]
+    labels = [label for label, _ in tabs_by_label]
+    library_index = labels.index("Series Builder") + 1
+    assert labels[library_index] == "Voice Library"
+    assert labels.count("Voice Library") == 1
+
+    reference, = (
+        block for block in app.blocks.values() if isinstance(block, gr.Audio) and block.label == "Reference audio"
+    )
+    assert reference._id in set(descendants(tabs_by_label[library_index][1]))
 
 
 def test_reference_upload_and_recording_transcribe_with_editable_fallback(tmp_path, monkeypatch):
@@ -1216,7 +1246,6 @@ def test_compare_resolves_remote_selection_for_the_current_endpoint(tmp_path, mo
 
 
 def test_browser_draft_restores_book_and_settings_without_starting_analysis(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "gradio"))
     monkeypatch.setattr(gradio_app, "installed_model_choices", lambda: [("Breeze TTS 2", "venv-breeze")])
     monkeypatch.setattr(gradio_app, "analyze_book_dialogue", lambda *a, **kw: pytest.fail("analysis on restore"))
@@ -1289,7 +1318,6 @@ def test_reimport_preserves_edits_and_range_until_source_or_segmentation_changes
 
     uploads = tmp_path / "uploads"
     uploads.mkdir()
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("GRADIO_TEMP_DIR", str(uploads))
     monkeypatch.setattr(gradio_app, "installed_model_choices", lambda: [("Breeze TTS 2", "venv-breeze")])
 

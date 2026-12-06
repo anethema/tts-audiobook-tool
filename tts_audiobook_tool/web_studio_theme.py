@@ -106,8 +106,6 @@ html { scrollbar-gutter: stable; }
 #app-heading h1, .studio-card-heading h2 { margin: 0; color: var(--body-text-color); }
 #app-heading h1 { font-size: clamp(1.38rem, 2.6vw, 1.9rem); letter-spacing: -0.045em; }
 .studio-card-heading h2 { font-size: 1.12rem; font-weight: 700; letter-spacing: -0.025em; }
-#studio-workspace { display: grid; grid-template-columns: minmax(255px, 1fr) minmax(0, 3.3fr); gap: 16px; }
-#studio-workspace > * { min-width: 0 !important; }
 #studio-tabs > .tab-wrapper { border: 0; padding-bottom: 0; }
 #studio-tabs > .tab-wrapper > [role="tablist"] {
     display: flex;
@@ -141,7 +139,7 @@ html { scrollbar-gutter: stable; }
     background: var(--background-fill-primary);
     box-shadow: var(--studio-shadow);
 }
-.studio-book-sources, .studio-production { gap: 12px; }
+.studio-book-sources, .studio-production, .voice-library-layout { gap: 12px; }
 .studio-book-sources > .column { gap: 8px; }
 .studio-projects {
     padding-inline-start: 16px;
@@ -151,23 +149,18 @@ html { scrollbar-gutter: stable; }
     border-style: dashed;
     background: var(--background-fill-secondary);
 }
-.studio-import-file button > .wrap, #narrator-reference button > .wrap {
+.studio-import-file button > .wrap, #voice-reference button > .wrap {
     height: auto !important;
     min-height: 0;
     line-height: 1.25;
 }
 .studio-import-file .icon-wrap { height: 16px; }
 .studio-import-file .icon-wrap svg { height: 16px; width: 16px; }
-#narrator-reference button { min-height: 126px; }
+#voice-reference button:has(> .wrap) { min-height: 126px; }
 #llm-key-status p {
     margin: 0;
     color: var(--body-text-color-subdued);
     font-size: 0.84rem;
-}
-#voice-settings .voice-reference-description p {
-    margin: 0;
-    color: var(--body-text-color-subdued);
-    font-size: 0.85rem;
 }
 #sample-players > div { flex: 1 1 275px; }
 #line-voice-picker > .wrap:has(> label) {
@@ -183,9 +176,8 @@ html { scrollbar-gutter: stable; }
     .studio-projects { padding: 12px 0 0; border-inline-start: 0; border-top: 1px solid var(--border-color-primary); }
 }
 @media (max-width: 760px) {
-    #studio-workspace { grid-template-columns: minmax(0, 1fr); }
-    #studio-main { grid-row: 1; }
-    #voice-settings { grid-row: 2; }
+    .voice-library-layout { flex-direction: column; }
+    .voice-library-layout > .column { min-width: 0 !important; width: 100%; }
     .studio-production > * { min-width: min(100%, 260px) !important; }
     .studio-import-file .icon-wrap { display: none; }
 }

@@ -1,4 +1,4 @@
-"""Gradio controls for the active narrator and its saved voice library."""
+"""Gradio controls for the voice library and active voice."""
 
 from __future__ import annotations
 
@@ -71,66 +71,74 @@ class VoicePanel:
         self.model_presets = {}
         self.preset_choices = {}
 
-        gr.Markdown("## Narrator voice", elem_classes="studio-card-heading")
-        gr.Markdown("Also used by text samples and voice chat.", elem_classes="voice-reference-description")
-        self.selected = gr.Dropdown(label="Saved voice", choices=[], interactive=True)
-        self.reference = gr.Audio(
-            sources=["upload", "microphone"], type="filepath", label="Reference audio", editable=False, buttons=[],
-            elem_id="narrator-reference",
-        )
-        self.transcript_status = gr.Textbox(label="Transcription status", interactive=False, visible=False)
-        with gr.Accordion("Reference transcript", open=False):
-            self.transcript = gr.Textbox(label="Reference transcript", lines=2, interactive=True)
-            self.language = gr.Textbox(value="en", label="Reference language code")
-            with gr.Row():
-                self.retry = gr.Button("Retry transcription", size="sm", min_width=105)
-                self.clear = gr.Button("Clear reference", size="sm", min_width=105)
-        with gr.Accordion("Manage voice library", open=False):
-            self.name = gr.Textbox(label="Voice name")
-            with gr.Row():
-                self.add = gr.Button("Add to library", size="sm", min_width=100)
-                self.save = gr.Button("Save voice", size="sm", min_width=80, interactive=False)
-                self.new = gr.Button("New voice", size="sm", min_width=80)
-            with gr.Row():
-                self.move_up = gr.Button("Move up", size="sm", min_width=75, interactive=False)
-                self.move_down = gr.Button("Move down", size="sm", min_width=85, interactive=False)
-                self.remove = gr.Button("Remove voice", size="sm", min_width=100, interactive=False)
-        self.library_status = gr.Textbox(label="Voice library status", interactive=False, visible=False)
-        with gr.Accordion("Trim reference", open=False):
-            with gr.Row():
-                self.trim_start = gr.Number(value=0, minimum=0, step=0.01, label="Start (seconds)", min_width=130)
-                self.trim_end = gr.Number(minimum=0, step=0.01, label="End (seconds)", min_width=130)
-            gr.Markdown("Leave the end blank to use the rest of the clip. Retry transcription after adjusting the trim.")
-            self.preview_trim = gr.Button("Preview trim", size="sm")
-            self.preview = gr.Audio(label="Trimmed reference", interactive=False, visible=False, buttons=[])
-            self.preview_status = gr.Textbox(label="Trim status", interactive=False, visible=False)
-            self.max_reference_silence = gr.Number(
-                label="Maximum internal silence (seconds)", minimum=IMPORT_LIMIT_SILENCE_DURATION_MIN,
-                maximum=IMPORT_LIMIT_SILENCE_DURATION_MAX, step=0.05,
-                info="Leave blank to keep existing pauses in the cloning audio.",
-            )
-        with gr.Accordion("Stereo and volume", open=False):
-            self.pan = gr.Slider(-100, 100, value=0, step=1, label="Stereo position (left −100, right 100)")
-            self.volume = gr.Slider(VOLUME_MIN, VOLUME_MAX, value=VOLUME_DEFAULT, step=1, label="Volume (%)")
-            self.reverb = gr.Dropdown(
-                choices=[(room.label, room.id) for room in RoomReverb], value=RoomReverb.OFF.id, label="Room reverb",
-            )
-        with gr.Accordion("Delivery instructions", open=False):
-            for model in TtsModelType.get_local_items():
-                spec = model.value
-                if spec.can_instructions or spec.ui.get("instructions_message"):
-                    self.model_directions[model.id] = gr.Textbox(label=spec.ui.get("proper_name") or model.id, lines=2)
-            self.instructions = gr.Textbox(label="Default delivery instructions", lines=2)
-        with gr.Accordion("Built-in voices", open=False):
-            for model, label, empty_label in (
-                ("qwen3tts_local", "Qwen3-TTS CustomVoice speaker", "Choose a speaker for CustomVoice"),
-                ("pocket_local", "Pocket TTS predefined voice", "Use the reference audio"),
-            ):
-                choices = [
-                    (empty_label, ""), *((preset.replace("_", " ").title(), preset) for preset in voice_presets_for(model)),
-                ]
-                self.preset_choices[model] = choices
-                self.model_presets[model] = gr.Dropdown(label=label, choices=choices, value="")
+        with gr.Row(equal_height=False, elem_classes="voice-library-layout"):
+            with gr.Column(scale=3, min_width=280, elem_classes="studio-card"):
+                self.selected = gr.Dropdown(
+                    label="Saved voice", choices=[], interactive=True,
+                    info="The active voice is used for audiobook narration, Text Sample, and Voice Chat.",
+                )
+                self.reference = gr.Audio(
+                    sources=["upload", "microphone"], type="filepath", label="Reference audio", editable=False,
+                    buttons=[], elem_id="voice-reference",
+                )
+                self.transcript_status = gr.Textbox(label="Transcription status", interactive=False, visible=False)
+                with gr.Accordion("Reference transcript", open=False):
+                    self.transcript = gr.Textbox(label="Reference transcript", lines=2, interactive=True)
+                    self.language = gr.Textbox(value="en", label="Reference language code")
+                    with gr.Row():
+                        self.retry = gr.Button("Retry transcription", size="sm", min_width=105)
+                        self.clear = gr.Button("Clear reference", size="sm", min_width=105)
+                self.name = gr.Textbox(label="Voice name")
+                with gr.Row():
+                    self.add = gr.Button("Add to library", size="sm", min_width=100)
+                    self.save = gr.Button("Save voice", size="sm", min_width=80, interactive=False)
+                    self.new = gr.Button("New voice", size="sm", min_width=80)
+                self.library_status = gr.Textbox(label="Voice library status", interactive=False, visible=False)
+                with gr.Accordion("Organize saved voices", open=False), gr.Row():
+                    self.move_up = gr.Button("Move up", size="sm", min_width=75, interactive=False)
+                    self.move_down = gr.Button("Move down", size="sm", min_width=85, interactive=False)
+                    self.remove = gr.Button("Remove voice", size="sm", min_width=100, interactive=False)
+
+            with gr.Column(scale=2, min_width=280, elem_classes="studio-card"):
+                with gr.Accordion("Trim reference", open=False):
+                    with gr.Row():
+                        self.trim_start = gr.Number(value=0, minimum=0, step=0.01, label="Start (seconds)", min_width=130)
+                        self.trim_end = gr.Number(minimum=0, step=0.01, label="End (seconds)", min_width=130)
+                    gr.Markdown("Leave the end blank to use the rest of the clip. Retry transcription after adjusting the trim.")
+                    self.preview_trim = gr.Button("Preview trim", size="sm")
+                    self.preview = gr.Audio(label="Trimmed reference", interactive=False, visible=False, buttons=[])
+                    self.preview_status = gr.Textbox(label="Trim status", interactive=False, visible=False)
+                    self.max_reference_silence = gr.Number(
+                        label="Maximum internal silence (seconds)", minimum=IMPORT_LIMIT_SILENCE_DURATION_MIN,
+                        maximum=IMPORT_LIMIT_SILENCE_DURATION_MAX, step=0.05,
+                        info="Leave blank to keep existing pauses in the cloning audio.",
+                    )
+                with gr.Accordion("Stereo and volume", open=False):
+                    self.pan = gr.Slider(-100, 100, value=0, step=1, label="Stereo position (left −100, right 100)")
+                    self.volume = gr.Slider(VOLUME_MIN, VOLUME_MAX, value=VOLUME_DEFAULT, step=1, label="Volume (%)")
+                    self.reverb = gr.Dropdown(
+                        choices=[(room.label, room.id) for room in RoomReverb],
+                        value=RoomReverb.OFF.id, label="Room reverb",
+                    )
+                with gr.Accordion("Delivery instructions", open=False):
+                    for model in TtsModelType.get_local_items():
+                        spec = model.value
+                        if spec.can_instructions or spec.ui.get("instructions_message"):
+                            self.model_directions[model.id] = gr.Textbox(
+                                label=spec.ui.get("proper_name") or model.id, lines=2,
+                            )
+                    self.instructions = gr.Textbox(label="Default delivery instructions", lines=2)
+                with gr.Accordion("Built-in voices", open=False):
+                    for model, label, empty_label in (
+                        ("qwen3tts_local", "Qwen3-TTS CustomVoice speaker", "Choose a speaker for CustomVoice"),
+                        ("pocket_local", "Pocket TTS predefined voice", "Use the reference audio"),
+                    ):
+                        choices = [
+                            (empty_label, ""),
+                            *((preset.replace("_", " ").title(), preset) for preset in voice_presets_for(model)),
+                        ]
+                        self.preset_choices[model] = choices
+                        self.model_presets[model] = gr.Dropdown(label=label, choices=choices, value="")
         self.other_directions = gr.State(())
         self.other_presets = gr.State(())
 
