@@ -2,7 +2,16 @@
 
 The Gradio app sends audiobook renders to your own Runpod queue endpoint. Workers run Breeze TTS 2 and, when enabled, Whisper validation. You import, analyze, and cast the book in the local app. The app collects the generated audio and timing data and assembles the M4B on your computer.
 
-## Build the worker image
+## Set up from the audiobook app
+
+1. Open **Audiobook generation → Render on → Runpod**. Paste your Runpod API key. For a new endpoint and volume, enable `account:read`, `catalog:read`, `serverless:read`, `serverless:write`, `volumes:read`, and `volumes:write`. Select **Remember API key** if you want the app to keep the key for your Windows user.
+2. Start with **Max workers** set to **1**. If you want to reuse a particular regional Network Volume, enter its name or ID in the setup options. Choose storage you control because it will hold voice samples, book text, and rendered audio.
+3. Click **Set up Runpod**. The app looks for a compatible audiobook endpoint and storage. When it needs new resources, it provisions an RTX 5090 queue with zero active workers and a 50 GB regional Network Volume. Storage starts accruing charges when created. Workers can scale to zero between books.
+4. The app fills in and saves the endpoint ID. Use **Test connection** to check queue access, then render a short line range to check worker startup and audio generation. On the first job, the worker downloads the pinned application release and installs its speech runtime on the Network Volume. Later workers reuse that installation and its model cache.
+
+Keep using the saved endpoint for later books. The setup button can restore a disabled app-managed worker limit or raise it when you want more GPUs. Existing manually deployed endpoints can also be used by entering their endpoint ID.
+
+## Manually build the worker image
 
 From the repository root, replace the example image name with a versioned tag in your Docker Hub account. The [worker Dockerfile](Dockerfile) builds an x86-64 Linux image with CUDA 12.8, Python 3.12, Breeze, Whisper, and the Runpod handler.
 
@@ -35,7 +44,7 @@ Estimate compute cost by multiplying billable seconds by the GPU's per-second ra
 ## Start, reconnect, and collect
 
 1. Import the book in **Audiobook**, analyze dialogue if needed, and finish assigning your narrator and character voices. Review the cast and line assignments. Use **Save new project** before starting so you can reopen the same project later.
-2. In **Audiobook generation**, set **Render on** to **Runpod**. Paste the endpoint ID and API key into **Runpod Serverless**. **Test connection** reads the endpoint's health status. On Windows or WSL, **Save settings and key** stores the endpoint and encrypts the key for your Windows user. You can also paste the key for the current browser session. **Forget key** removes the saved local copy. To revoke a key, use Runpod's credentials page. [Runpod credentials](https://docs.runpod.io/get-started/credentials).
+2. In **Audiobook generation**, set **Render on** to **Runpod**. Setup fills in the endpoint ID. For a manually deployed endpoint, enter its ID in the Runpod settings. **Test connection** reads the endpoint's health status. On Windows or WSL, **Save settings and key** stores the endpoint and encrypts the key for your Windows user. You can also paste the key for the current browser session. **Forget key** removes the saved local copy. To revoke a key, use Runpod's credentials page. [Runpod credentials](https://docs.runpod.io/get-started/credentials).
 3. In **Generation settings**, choose the line range, batch size, and Breeze performance cues. Keep **Validate audio with Whisper** on to verify the speech and save Whisper timings. Turn off **Force CPU for speech synthesis** in **Settings → Speech runtime preferences** for Runpod. Clear any Breeze LoRA selection before starting. Use **Export M4B when all lines are ready** to assemble an M4B after the whole book has checkpoint audio.
 4. Select **Generate or resume audiobook**. The first worker may need to download model weights to the shared cache. Wait until **Console output** shows `Runpod running`, which indicates submission is complete. Submitted render jobs continue if you close the browser or stop the local app, and Runpod continues billing for worker activity.
 5. To collect after a disconnect, reopen the same project and text revision with the same endpoint and volume. Choose **Resume saved Runpod render**. The app retrieves completed audio and validation timing files from the volume, including when the provider no longer shows the original job result. Keep the app open while it collects results. Use **Download M4B** when the full export is ready or **Review and export generated audio** to review and export available takes.
@@ -43,7 +52,7 @@ Estimate compute cost by multiplying billable seconds by the GPU's per-second ra
 ### Failed or interrupted runs
 
 - If a worker failed or a connection dropped, check the endpoint queue and worker logs, then choose **Resume saved Runpod render**. The app collects the checkpoints it can recover and retries incomplete work using the saved render settings. If a submission is awaiting a receipt, check the queue and reconnect after the worker starts so the app can find the original submission.
-- If Runpod reduced **Max workers** to zero after days of endpoint inactivity, raise it to at least one before resuming. Collection needs a worker to read the volume. [Endpoint settings](https://docs.runpod.io/serverless/endpoints/endpoint-configurations).
+- If Runpod reduced **Max workers** to zero after days of endpoint inactivity, click **Set up Runpod** to reactivate an app-managed endpoint. For a manually deployed endpoint, raise its limit to at least one in Runpod. Collection needs a worker to read the volume. [Endpoint settings](https://docs.runpod.io/serverless/endpoints/endpoint-configurations).
 - Use **Stop generation** while the app is following the render, or **Cancel saved Runpod render** after reconnecting. If Runpod cannot confirm cancellation, check the endpoint queue and retry the cancellation. Collected local takes remain available for review.
 - Resume uses the cast and settings from submission. To apply an edited book, a revised cast, or a smaller batch size after an out-of-memory error, settle or cancel the saved run, then start a new render with the updated project and settings.
 

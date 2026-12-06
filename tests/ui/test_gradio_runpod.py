@@ -9,6 +9,7 @@ gr = pytest.importorskip("gradio", minversion="6.17.3")
 from test_gradio_voice_workflow import VoiceApp
 from tts_audiobook_tool import gradio_app, web_api_keys, web_runpod_panel
 from tts_audiobook_tool.generation_events import BookRenderTelemetry
+from tts_audiobook_tool.web_runpod_client import RunpodError
 
 
 @pytest.fixture
@@ -20,6 +21,118 @@ def runpod_ui(tmp_path, monkeypatch):
     monkeypatch.setattr(web_runpod_panel, "_preferences_path", lambda: preference_path)
     monkeypatch.setattr(web_api_keys, "_storage_directory", lambda: tmp_path / "keys")
     return preference_path
+
+
+def test_runpod_setup_saves_endpoint_and_can_reuse_saved_key(runpod_ui, tmp_path, monkeypatch):
+    key = token_urlsafe(24)
+    replacement = token_urlsafe(24)
+    endpoint = "render-endpoint"
+    ciphertext = b"protected setup key fixture"
+    calls = []
+
+    def protect(method, _digest, data):
+        if method == "Protect":
+            assert data == key.encode("ascii")
+            return ciphertext
+        assert method == "Unprotect" and data == ciphertext
+        return key.encode("ascii")
+
+    def setup(api_key, **options):
+        calls.append(options)
+        if api_key == replacement:
+            raise RunpodError(f"Invalid key. {api_key}")
+        assert api_key == key
+        return endpoint, f"Endpoint {endpoint} is configured. {api_key}"
+
+    monkeypatch.setattr(web_api_keys, "_run_dpapi", protect)
+    monkeypatch.setattr(web_runpod_panel, "setup_runpod", setup)
+
+    async def exercise():
+        ui = VoiceApp()
+        await ui.run(ui.event("restore_runpod_preferences"))
+        await ui.run(ui.event("show_runpod_mode"), "runpod")
+        assert calls == []
+
+        provision = ui.event("configure_runpod")
+        assert provision.queue and provision.api_visibility == "private"
+        assert provision.inputs[1].type == "password"
+        assert ui.values[provision.inputs[2]._id] == 1
+        saved, cleared, key_status, status = (await ui.run(provision, "", key, 1, "", True))[0]
+        assert saved == endpoint and cleared == ""
+        assert "saved for this endpoint" in key_status
+        assert status["visible"] and endpoint in status["value"] and key not in status["value"]
+        assert key not in runpod_ui.read_text(encoding="utf-8")
+        assert json.loads(runpod_ui.read_text(encoding="utf-8"))["endpoint_id"] == endpoint
+        ciphertexts = list((tmp_path / "keys").iterdir())
+        assert len(ciphertexts) == 1 and ciphertexts[0].read_bytes() == ciphertext
+
+        reopened = VoiceApp()
+        await reopened.run(reopened.event("restore_runpod_preferences"))
+        assert len(calls) == 1
+        saved, _, key_status, status = (await reopened.run(reopened.event("configure_runpod")))[0]
+        assert saved == endpoint and "saved for this endpoint" in key_status
+        assert status["visible"] and key not in status["value"]
+        _, cleared, _, failed = (await reopened.run(reopened.event("configure_runpod"), endpoint, replacement, 1, "", True))[0]
+        assert cleared.get("__type__") == "update" and "value" not in cleared
+        assert "Invalid key" in failed["value"] and replacement not in failed["value"]
+        assert web_runpod_panel.runpod_credentials(endpoint, "") == (endpoint, key)
+
+    asyncio.run(exercise())
+    assert calls == [
+        {"endpoint_id": "", "max_workers": 1, "existing_volume": ""},
+        {"endpoint_id": endpoint, "max_workers": 1, "existing_volume": ""},
+        {"endpoint_id": endpoint, "max_workers": 1, "existing_volume": ""},
+    ]
+
+
+@pytest.mark.parametrize("remember", [False, True], ids=["session-only", "protected-storage-unavailable"])
+def test_runpod_setup_keeps_pasted_key_and_endpoint_through_failures(runpod_ui, tmp_path, monkeypatch, remember):
+    key = token_urlsafe(24)
+    endpoint = "render-endpoint"
+    calls = []
+
+    def setup(api_key, **options):
+        assert api_key == key
+        calls.append(options)
+        if options["endpoint_id"]:
+            raise RunpodError(f"Runpod rejected setup. {api_key}")
+        return endpoint, f"Endpoint {endpoint} is configured."
+
+    def unavailable(method, _digest, _data):
+        assert remember and method == "Protect"
+        raise web_api_keys.StoredApiKeyError("Windows key protection was unavailable.")
+
+    monkeypatch.setattr(web_runpod_panel, "setup_runpod", setup)
+    monkeypatch.setattr(web_api_keys, "_run_dpapi", unavailable)
+
+    async def exercise():
+        ui = VoiceApp()
+        provision = ui.event("configure_runpod")
+        _, _, _, missing = (await ui.run(provision, "", "", 1, "", remember))[0]
+        assert missing["visible"] and "API key" in missing["value"]
+        assert calls == [] and not runpod_ui.exists()
+
+        for component, value in zip(provision.inputs[1:], (key, 3, "  my-volume  ", remember), strict=True):
+            ui.values[component._id] = value
+        saved, _, key_status, succeeded = (await ui.run(provision))[0]
+        assert saved == endpoint and "browser session" in key_status
+        assert succeeded["visible"] and endpoint in succeeded["value"]
+        assert ("Could not save the API key" in succeeded["value"]) == remember
+        assert not list((tmp_path / "keys").glob("*.dpapi"))
+        assert web_runpod_panel.runpod_credentials(saved, ui.values[provision.inputs[1]._id]) == (endpoint, key)
+        saved_preferences = runpod_ui.read_bytes()
+
+        _, _, _, failed = (await ui.run(provision))[0]
+        assert failed["visible"] and "Runpod rejected setup" in failed["value"] and key not in failed["value"]
+        assert ui.values[provision.inputs[0]._id] == endpoint
+        assert ui.values[provision.inputs[1]._id] == key
+        assert runpod_ui.read_bytes() == saved_preferences
+
+    asyncio.run(exercise())
+    assert calls == [
+        {"endpoint_id": "", "max_workers": 3, "existing_volume": "my-volume"},
+        {"endpoint_id": endpoint, "max_workers": 3, "existing_volume": "my-volume"},
+    ]
 
 
 def test_runpod_preferences_and_key_are_separate_from_draft_and_llm(runpod_ui, tmp_path, monkeypatch):
@@ -99,6 +212,7 @@ def test_runpod_render_and_resume_follow_shared_progress_and_download(runpod_ui,
         assert options["max_in_flight"] == 3
         assert options["validate_audio"] and options["performance_cues"] and options["auto_concat"]
         assert options["first_line"] == 1 and options["last_line"] is None
+        options["on_status"]("Waiting for a Runpod worker to prepare the book.")
         options["on_telemetry"](BookRenderTelemetry(0, 1))
         return "Started the Runpod render."
 
@@ -145,7 +259,7 @@ def test_runpod_render_and_resume_follow_shared_progress_and_download(runpod_ui,
             assert completed[1]["visible"] and completed[1]["value"]["orig_name"] == output.name
             assert completed[2]["interactive"] is False
         (activity, *_), = await ui.run(ui.event("refresh_activity"))
-        assert "Collected audiobook" in activity and key not in activity
+        assert "Waiting for a Runpod worker" in activity and "Collected audiobook" in activity and key not in activity
         (cancelled,), = await ui.run(ui.event("cancel_saved_runpod_render"))
         assert "Cancellation requested" in cancelled["value"]
 

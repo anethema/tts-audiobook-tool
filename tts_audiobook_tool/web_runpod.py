@@ -133,6 +133,7 @@ def start_runpod_render(
     batch_size=PROJECT_BATCH_SIZE_DEFAULT, model_options=None, first_line=1, last_line=None,
     regenerate=False, auto_concat=True, strictness=None, max_retries=PROJECT_MAX_RETRIES_DEFAULT,
     runtime_settings=None, performance_cues=False, character_voices=False, on_telemetry=None, cancel_event=None,
+    on_status=None,
 ) -> str:
     client = RunpodClient(endpoint_id, api_key)
     runtime = runtime_settings or WebRuntimeSettings()
@@ -208,7 +209,7 @@ def start_runpod_render(
                 (pid, uuid4().hex, json.dumps(missing[n:n+shard_size])) for n in range(0, len(missing), shard_size)
             ))
         plan = latest(db)
-        _submit(session, db, plan, client, cancel_event)
+        _submit(session, db, plan, client, cancel_event, on_status=on_status)
         _notify(db, plan, on_telemetry)
         return describe(db, plan)
 
@@ -217,7 +218,7 @@ def _cancelled(event):
     return event is not None and event.is_set()
 
 
-def _submit(session, db, plan, client, cancel_event=None):
+def _submit(session, db, plan, client, cancel_event=None, *, on_status=None):
     if plan["sha256"] and not plan["staged"]:
         packed = safe_child(root(session), f"{plan['snapshot']}.gz").read_bytes()
         if hashlib.sha256(packed).hexdigest() != plan["sha256"]:
@@ -229,7 +230,7 @@ def _submit(session, db, plan, client, cancel_event=None):
             payload = {"version": 1, "action": "stage", "snapshot": plan["snapshot"], "sha256": plan["sha256"],
                        "part": part, "parts": parts,
                        "data": base64.b64encode(packed[part*_PART_SIZE:(part+1)*_PART_SIZE]).decode("ascii")}
-            reply = client.invoke(payload)
+            reply = client.invoke(payload, cancel_event=cancel_event, on_status=on_status)
             if reply.get("snapshot") != plan["snapshot"] or reply.get("part") != part:
                 raise RunpodError("The Runpod worker did not acknowledge the book snapshot.")
         with db:
@@ -361,7 +362,7 @@ def _finish(session, db, plan, on_telemetry, cancel_event):
         return str(output)
 
 
-def refresh_runpod_render(session, *, endpoint_id, api_key, on_telemetry=None, cancel_event=None):
+def refresh_runpod_render(session, *, endpoint_id, api_key, on_telemetry=None, cancel_event=None, on_status=None):
     client = RunpodClient(endpoint_id, api_key)
     with manifest(session, write=True) as db:
         plan = _get_plan(db, client)
@@ -377,13 +378,13 @@ def refresh_runpod_render(session, *, endpoint_id, api_key, on_telemetry=None, c
         if plan["phase"] not in _ACTIVE:
             raise RunpodError(describe(db, plan) + " Resume the saved render to continue.")
         if plan["phase"] == "submitting":
-            _submit(session, db, plan, client, cancel_event)
+            _submit(session, db, plan, client, cancel_event, on_status=on_status)
         _refresh_shards(session, db, plan, client, cancel_event)
         if _cancelled(cancel_event):
             return describe(db, plan), None
         states = {row[0] for row in db.execute("SELECT DISTINCT state FROM shards WHERE plan=?", (plan["id"],))}
         if "pending" in states:
-            _submit(session, db, plan, client, cancel_event)
+            _submit(session, db, plan, client, cancel_event, on_status=on_status)
         elif states <= {"collected", "incomplete", "awaiting"}:
             if "awaiting" in states:
                 phase(db, plan, "awaiting receipt")

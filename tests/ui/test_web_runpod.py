@@ -5,12 +5,13 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import soundfile
 
-from tts_audiobook_tool import runpod_worker, web_runpod
+from tts_audiobook_tool import runpod_worker, web_runpod, web_runpod_client
 from tts_audiobook_tool.app_types import Book, BookSection
 from tts_audiobook_tool.app_types.app_metadata import AppMetadata
 from tts_audiobook_tool.app_types.phrase import Phrase, PhraseGroup, Reason
@@ -42,7 +43,7 @@ def queue(tmp_path, monkeypatch):
         missing_index = None
         corrupt = None
 
-        def invoke(self, payload):
+        def invoke(self, payload, **_options):
             self.calls.append(payload["action"])
             result = runpod_worker._handle({"input": payload}, threading.Event())
             if payload["action"] == "collect" and self.corrupt:
@@ -123,6 +124,69 @@ def test_uncertain_submission_resolves_by_receipt_without_replay(queue):
     assert output is None and "2/2" in status
     assert "lookup" in fake.calls
     assert len(fake.submissions) == 1
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["cold-start-succeeds", "queue-timeout"])
+def test_runpod_stage_polls_the_original_job_past_five_minutes(queue, monkeypatch, finish):
+    session, fake = queue
+    client = RunpodClient(**AUTH)
+    invoke = fake.invoke
+    elapsed = 0
+    calls = []
+    updates = []
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def request(method, operation, *, body=None, **_options):
+        calls.append((method, operation))
+        if method == "POST":
+            assert operation == "runsync?wait=2000"
+            stage_payload.append(body["input"])
+            return {"status": "IN_QUEUE", "id": "stage-job"}
+        assert operation == "status/stage-job"
+        if finish and elapsed >= 1000:
+            return {"status": "COMPLETED", "output": invoke(stage_payload[0])}
+        return {"status": "IN_QUEUE"}
+
+    stage_payload = []
+    monkeypatch.setattr(web_runpod_client, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(fake, "invoke", client.invoke)
+
+    if finish:
+        assert "running" in web_runpod.start_runpod_render(session, CAST, **AUTH, on_status=updates.append)
+        assert elapsed == 1000 and len(fake.submissions) == 1
+    else:
+        with pytest.raises(RunpodError, match="stage-job.*resuming the saved render"):
+            web_runpod.start_runpod_render(session, CAST, **AUTH, on_status=updates.append)
+        assert elapsed == 30 * 60 and not fake.submissions
+    assert sum(method == "POST" for method, _ in calls) == 1
+    assert len(updates) == 1 and "waiting" in updates[0].lower()
+
+
+def test_stop_cancels_queued_runpod_stage_job(queue, monkeypatch):
+    session, fake = queue
+    client = RunpodClient(**AUTH)
+    stop = threading.Event()
+    calls = []
+
+    def request(method, operation, **_options):
+        calls.append((method, operation))
+        if operation == "runsync?wait=2000":
+            stop.set()
+            return {"status": "IN_QUEUE", "id": "stage-job"}
+        assert operation == "cancel/stage-job"
+        return {"status": "CANCELLED"}
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(fake, "invoke", client.invoke)
+    with pytest.raises(RunpodError, match="Stopped preparing"):
+        web_runpod.start_runpod_render(session, CAST, **AUTH, cancel_event=stop)
+    assert calls == [("POST", "runsync?wait=2000"), ("POST", "cancel/stage-job")]
+    assert not fake.submissions
+    assert "stopped" in web_runpod.cancel_runpod_render(session, **AUTH)
 
 
 def test_partial_result_requires_explicit_resume_and_reuses_remote_token(queue):

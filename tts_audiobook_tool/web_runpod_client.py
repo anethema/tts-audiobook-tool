@@ -10,6 +10,7 @@ import requests
 MAX_PARALLEL_SUBMISSIONS = 32
 JOB_TTL_SECONDS = 7 * 24 * 3600
 _BUSY = {"IN_QUEUE", "IN_PROGRESS"}
+_STAGE_WAIT_SECONDS = 30 * 60
 
 
 class RunpodError(ValueError):
@@ -81,20 +82,51 @@ class RunpodClient:
         })
         return _job_id(result.get("id"))
 
-    def status(self, job_id: str):
-        return self._request("GET", f"status/{_job_id(job_id)}", allow_missing=True)
+    def status(self, job_id: str, *, timeout=30):
+        return self._request("GET", f"status/{_job_id(job_id)}", timeout=timeout, allow_missing=True)
 
     def cancel(self, job_id: str):
         self._request("POST", f"cancel/{_job_id(job_id)}", allow_missing=True)
 
-    def invoke(self, payload: dict) -> dict:
-        result = self._request("POST", "runsync?wait=60000", body={"input": payload}, timeout=75)
-        deadline = time.monotonic() + 300
+    def invoke(self, payload: dict, *, cancel_event=None, on_status=None) -> dict:
+        staging = payload.get("action") == "stage"
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunpodError("Generation stopped.")
+        start = time.monotonic()
+        operation, timeout = ("runsync?wait=2000", 10) if staging else ("runsync?wait=60000", 75)
+        result = self._request("POST", operation, body={"input": payload}, timeout=timeout)
+        deadline = start + _STAGE_WAIT_SECONDS if staging else time.monotonic() + 300
         if result.get("status") in _BUSY:
             job_id = _job_id(result.get("id"))
-            while result.get("status") in _BUSY and time.monotonic() < deadline:
-                time.sleep(2)
-                result = self.status(job_id)
+            if staging and on_status is not None:
+                on_status("Waiting for a Runpod worker to prepare the book. A cold start can take several minutes.")
+            try:
+                while result.get("status") in _BUSY:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if staging:
+                            raise RunpodError(
+                                f"Runpod is still preparing the book after 30 minutes. Check job {job_id} and the worker "
+                                "logs in Runpod before resuming the saved render."
+                            )
+                        break
+                    delay = min(5 if staging else 2, remaining)
+                    if cancel_event is None:
+                        time.sleep(delay)
+                    elif cancel_event.wait(delay):
+                        raise RunpodError("Stopped preparing the book on Runpod.")
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        result = self.status(job_id, timeout=min(timeout if staging else 30, remaining))
+            except RunpodError:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        self.cancel(job_id)
+                    except RunpodError:
+                        raise RunpodError(
+                            f"Could not confirm cancellation of Runpod storage job {job_id}. Check the Runpod queue."
+                        ) from None
+                raise
         output = result.get("output")
         if result.get("status") != "COMPLETED" or not isinstance(output, dict) or "error" in output:
             raise RunpodError("The Runpod worker could not complete the storage request. Check its logs and volume mount.")

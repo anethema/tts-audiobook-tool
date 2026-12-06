@@ -1,4 +1,4 @@
-"""Runpod preferences, credential controls and the browser render lifecycle."""
+"""Runpod setup, preferences, credentials and the browser render lifecycle."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
@@ -15,6 +15,7 @@ from tts_audiobook_tool.web_runpod import (
     runpod_render_active, runpod_render_status, start_runpod_render,
 )
 from tts_audiobook_tool.web_runpod_client import MAX_PARALLEL_SUBMISSIONS, validate_endpoint_id
+from tts_audiobook_tool.web_runpod_setup import MAX_SETUP_WORKERS, setup_runpod
 
 
 LOCAL = "local"
@@ -24,6 +25,7 @@ DEFAULT_PARALLEL_SUBMISSIONS = 2
 _KEY_NAMESPACE = "runpod"
 _KEY_SAVED = "Runpod API key saved for this endpoint."
 _KEY_MISSING = "No Runpod API key saved for this endpoint."
+_KEY_SESSION = "The pasted key is available in this browser session."
 RUNPOD_CSS = """
 #studio-runpod-controls { display: none; }
 #studio-audiobook-generation:has(#studio-render-backend input[value="runpod"]:checked) #studio-runpod-controls {
@@ -37,6 +39,13 @@ RUNPOD_CSS = """
 
 def _key_location(endpoint_id: str) -> str:
     return f"https://api.runpod.ai/v2/{endpoint_id}/health"
+
+
+def _validate_endpoint_for_key(endpoint_id: str, key: str) -> str:
+    endpoint_id = validate_endpoint_id(endpoint_id)
+    if key and key in endpoint_id:
+        raise RunpodError("Put the API key in the Runpod API key field and enter an endpoint ID separately.")
+    return endpoint_id
 
 
 def runpod_credentials(endpoint_id: str, pasted_key: str | None) -> tuple[str, str]:
@@ -70,11 +79,11 @@ def render_runpod_book(session, voices, *, endpoint_id, api_key, cancel_event, o
             report(resume_runpod_render(session, **connection))
         else:
             report(start_runpod_render(
-                session, voices, **connection, **options, on_telemetry=on_telemetry, cancel_event=cancel_event,
+                session, voices, **connection, **options, on_telemetry=on_telemetry, cancel_event=cancel_event, on_status=report,
             ))
         while not cancel_event.is_set():
             status, output = refresh_runpod_render(
-                session, **connection, on_telemetry=on_telemetry, cancel_event=cancel_event,
+                session, **connection, on_telemetry=on_telemetry, cancel_event=cancel_event, on_status=report,
             )
             report(status)
             if cancel_event.is_set():
@@ -82,9 +91,10 @@ def render_runpod_book(session, voices, *, endpoint_id, api_key, cancel_event, o
             if not runpod_render_active(session):
                 return output
             cancel_event.wait(2)
-    except RunpodError:
+    except RunpodError as exc:
         if not cancel_event.is_set():
             raise
+        report(str(exc))
     raise RunpodError(cancel_runpod_render(session, **connection))
 
 
@@ -133,11 +143,12 @@ def _save_preferences(**changes) -> None:
 
 
 def _saved_key_status(endpoint_id: str) -> str:
+    if not endpoint_id:
+        return ""
     try:
-        if endpoint_id:
-            endpoint = validate_endpoint_id(endpoint_id)
-            if has_api_key(_key_location(endpoint), namespace=_KEY_NAMESPACE):
-                return _KEY_SAVED
+        endpoint = validate_endpoint_id(endpoint_id)
+        if has_api_key(_key_location(endpoint), namespace=_KEY_NAMESPACE):
+            return _KEY_SAVED
     except RunpodError as exc:
         return str(exc)
     except StoredApiKeyError:
@@ -156,22 +167,41 @@ class RunpodPanel:
             label="Rendering preferences", value=initial_error, interactive=False, visible=bool(initial_error),
         )
         with gr.Column(elem_id="studio-runpod-controls", min_width=0), gr.Accordion("Runpod Serverless", open=True):
-            gr.Markdown(
-                "Your endpoint runs **Breeze TTS 2** and Whisper using this book's text, cast, and reference recordings. "
-                "Submitted jobs continue if this app closes."
-            )
-            self.endpoint = gr.Textbox(label="Runpod endpoint ID", value=defaults.endpoint_id, interactive=True)
             self.key = gr.Textbox(label="Runpod API key", type="password", interactive=True)
-            self.parallel = gr.Number(
-                label="Parallel submissions", value=defaults.max_in_flight, minimum=1, maximum=MAX_PARALLEL_SUBMISSIONS,
-                precision=0, interactive=True, info="Your endpoint's worker limit controls GPU concurrency.",
+            self.remember_key = gr.Checkbox(label="Remember API key", info="Encrypt the key for your Windows user.")
+            gr.Markdown(
+                "Set up Runpod finds or creates an endpoint for **Breeze TTS 2** and Whisper. New endpoints scale "
+                "to zero GPU workers when idle. Setup can create a **50 GB regional network volume** that Runpod "
+                "bills for even when no workers are running. Enter an existing volume in Advanced Runpod settings "
+                "to reuse it."
             )
-            with gr.Row():
-                self.save = gr.Button("Save settings and key", size="sm")
-                self.forget = gr.Button("Forget key", size="sm")
-                self.test = gr.Button("Test connection", size="sm")
+            self.setup = gr.Button("Set up Runpod", variant="primary")
+            self.connection_status = gr.Textbox(label="Runpod setup and connection", interactive=False, visible=False)
             self.key_status = gr.Markdown(_saved_key_status(defaults.endpoint_id), elem_id="runpod-key-status")
-            self.connection_status = gr.Textbox(label="Runpod connection", interactive=False, visible=False)
+            with gr.Accordion("Advanced Runpod settings", open=False):
+                self.endpoint = gr.Textbox(
+                    label="Runpod endpoint ID", value=defaults.endpoint_id, interactive=True,
+                    info="Leave blank for automatic setup, or enter an existing queue endpoint ID.",
+                )
+                self.existing_volume = gr.Textbox(
+                    label="Existing network volume (name or ID)", interactive=True,
+                    info="Use this volume when setup needs to create an endpoint.",
+                )
+                self.max_workers = gr.Number(
+                    label="Max workers", value=1, minimum=1, maximum=MAX_SETUP_WORKERS, precision=0, interactive=True,
+                    info="Set the limit for a new endpoint or raise the limit on an endpoint managed by this app.",
+                )
+                self.parallel = gr.Number(
+                    label="Parallel submissions", value=defaults.max_in_flight, minimum=1, maximum=MAX_PARALLEL_SUBMISSIONS,
+                    precision=0, interactive=True, info="Number of requests this app can submit at once.",
+                )
+                with gr.Row():
+                    self.save = gr.Button("Save settings and key", size="sm")
+                    self.forget = gr.Button("Forget key", size="sm")
+                    self.test = gr.Button("Test connection", size="sm")
+            gr.Markdown(
+                "Runpod uses this book's text, cast, and reference recordings. Submitted jobs continue if this app closes."
+            )
             with gr.Row():
                 self.resume = gr.Button("Resume saved Runpod render", size="sm", interactive=False)
                 self.cancel = gr.Button("Cancel saved Runpod render", size="sm", interactive=False)
@@ -213,15 +243,55 @@ class RunpodPanel:
                 error = str(exc)
             return gr.update(value=error, visible=bool(error))
 
-        def save_runpod_settings(endpoint, key, parallel):
+        def configure_runpod(endpoint, key, max_workers, existing_volume, remember_key):
+            pasted_key = (key or "").strip()
+            secret = pasted_key
             try:
-                settings = _Preferences(RUNPOD, validate_endpoint_id(endpoint), parallel)
+                endpoint = (endpoint or "").strip()
+                if endpoint:
+                    endpoint = _validate_endpoint_for_key(endpoint, secret)
+                    if not secret:
+                        _, secret = runpod_credentials(endpoint, None)
+                if not secret:
+                    raise RunpodError("Enter a Runpod API key to set up Runpod.")
+                endpoint, message = setup_runpod(
+                    secret, endpoint_id=endpoint, max_workers=max_workers, existing_volume=(existing_volume or "").strip(),
+                )
+                endpoint = _validate_endpoint_for_key(endpoint, secret)
+            except (RunpodError, StoredApiKeyError) as exc:
+                return gr.skip(), gr.skip(), gr.skip(), gr.update(value=runpod_message(str(exc), secret), visible=True)
+            except Exception:
+                return gr.skip(), gr.skip(), gr.skip(), gr.update(value="Could not set up Runpod.", visible=True)
+
+            try:
+                _save_preferences(endpoint_id=endpoint)
+            except RunpodError as exc:
+                message = f"{message} {exc}"
+
+            key_update = gr.skip()
+            session_key = bool(pasted_key)
+            if remember_key and pasted_key:
+                try:
+                    save_api_key(_key_location(endpoint), secret, namespace=_KEY_NAMESPACE)
+                    key_update = ""
+                    session_key = False
+                except StoredApiKeyError:
+                    message = f"{message} Could not save the API key."
+            key_status = _saved_key_status(endpoint)
+            if session_key:
+                key_status = f"{_KEY_SESSION} {key_status}"
+            return endpoint, key_update, key_status, gr.update(value=runpod_message(message, secret), visible=True)
+
+        def save_runpod_settings(endpoint, key, parallel):
+            secret = (key or "").strip()
+            try:
+                settings = _Preferences(RUNPOD, _validate_endpoint_for_key(endpoint, secret), parallel)
                 _save_preferences(endpoint_id=settings.endpoint_id, max_in_flight=settings.max_in_flight)
-                if key and key.strip():
-                    save_api_key(_key_location(settings.endpoint_id), key, namespace=_KEY_NAMESPACE)
+                if secret:
+                    save_api_key(_key_location(settings.endpoint_id), secret, namespace=_KEY_NAMESPACE)
                 message = "Saved Runpod settings."
             except (RunpodError, StoredApiKeyError) as exc:
-                return gr.skip(), _saved_key_status(endpoint), gr.update(value=str(exc), visible=True)
+                return gr.skip(), _saved_key_status(endpoint), gr.update(value=runpod_message(str(exc), secret), visible=True)
             return "", _saved_key_status(endpoint), gr.update(value=message, visible=True)
 
         def forget_runpod_key(endpoint):
@@ -251,6 +321,11 @@ class RunpodPanel:
         self.endpoint.input(
             lambda endpoint: (_saved_key_status(endpoint), gr.update(value="", visible=False)),
             self.endpoint, [self.key_status, self.connection_status], **event,
+        )
+        self.setup.click(
+            configure_runpod, [self.endpoint, self.key, self.max_workers, self.existing_volume, self.remember_key],
+            [self.endpoint, self.key, self.key_status, self.connection_status], api_visibility="private", queue=True,
+            show_progress="full", trigger_mode="once",
         )
         self.save.click(save_runpod_settings, [self.endpoint, self.key, self.parallel],
                         [self.key, self.key_status, self.connection_status], **event)
