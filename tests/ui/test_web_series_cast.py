@@ -76,12 +76,13 @@ def test_series_apply_keeps_manual_cast_and_skips_ambiguous_or_unavailable_roles
     save_series_roles(
         "Saga",
         [
-            SeriesRoleAssignment("Narrator", voice, narrator=True),
+            SeriesRoleAssignment("Narrator", voice, ("Disembodied Voice",), narrator=True),
             SeriesRoleAssignment("Aleth", voice, ("The friend",)),
             SeriesRoleAssignment("Berin", voice, ("The friend",)),
             SeriesRoleAssignment("Crow", voice),
             SeriesRoleAssignment("Dalia", removed),
-            SeriesRoleAssignment("Farron", voice),
+            SeriesRoleAssignment("Farron", voice, ("Elder Farron",)),
+            SeriesRoleAssignment("Astra", voice, ("Sky Captain",)),
         ],
         root=series_root, voice_root=voice_root,
     )
@@ -92,18 +93,22 @@ def test_series_apply_keeps_manual_cast_and_skips_ambiguous_or_unavailable_roles
         RosterCharacter("CROW_TWO", "Crow"),
         RosterCharacter("DALIA", "Dalia"),
         RosterCharacter("FARRON", "Farron"),
+        RosterCharacter("ELDER_FARRON", "Elder Farron"),
+        RosterCharacter("ASTRA", "Astra", ("Sky Captain",)),
         RosterCharacter("NEW", "New character"),
+        RosterCharacter("VOICE", "Disembodied Voice"),
     )))
     default_gender = next(iter(GENDER_DEFAULT_CAST_ROLES))
     manual = {"FARRON": RenderVoice(), default_gender: RenderVoice(name="Manual fallback")}
     result = apply_series_cast(
         "Saga", session, manual, narrator_has_assignment=True, root=series_root, voice_root=voice_root,
     )
-    assert result.cast == manual and result.narrator is None
+    assert result.cast == {**manual, "ASTRA": RenderVoice(name="Available")} and result.narrator is None
+    assert result.assigned == ("Astra",)
     assert result.kept == ("Narrator", "Farron")
-    assert result.ambiguous == ("The friend", "Crow", "Crow")
+    assert result.ambiguous == ("The friend", "Crow", "Crow", "Elder Farron")
     assert result.unavailable == ("Dalia",)
-    assert result.unmatched == ("New character",)
+    assert result.unmatched == ("New character", "Disembodied Voice")
     assert "Saved voice unavailable for Dalia." in result.message
     with pytest.raises(SeriesCastError, match="Choose a series"):
         apply_series_cast("Another saga", session, manual, root=series_root, voice_root=voice_root)

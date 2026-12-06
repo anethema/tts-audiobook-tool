@@ -505,15 +505,20 @@ def apply_series_cast(
     if not roles:
         raise SeriesCastError("Choose a series with saved voice assignments.")
     narrator_role = next((role for role in roles if role.narrator), None)
-    character_roles = [(role, role.name_keys) for role in roles if not role.narrator]
+    character_roles = [role for role in roles if not role.narrator]
+    role_positions_by_name: dict[str, list[int]] = defaultdict(list)
+    for position, role in enumerate(character_roles):
+        for key in role.name_keys:
+            role_positions_by_name[key].append(position)
     characters = [
         character for character in (session.roster.characters if session.roster is not None else ())
         if not character.is_narrator and character.id != "NARRATOR"
     ]
-    candidates = {
-        character.id: [role for role, names in character_roles if names & character.name_keys()]
-        for character in characters
-    }
+    candidates = {}
+    for character in characters:
+        # Several aliases can match one saved role. Keep each role once in saved order.
+        positions = {position for key in character.name_keys() for position in role_positions_by_name.get(key, ())}
+        candidates[character.id] = [character_roles[position] for position in sorted(positions)]
     occurrences = Counter(role.key for matches in candidates.values() for role in matches)
     resolved_voices: dict[str, SavedVoice | None] = {}
 
