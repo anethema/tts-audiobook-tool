@@ -28,9 +28,8 @@ _KEY_SAVED = "Runpod API key saved for this endpoint."
 _KEY_MISSING = "No Runpod API key saved for this endpoint."
 _KEY_SESSION = "The pasted key is available in this browser session."
 RUNPOD_CSS = """
-#studio-runpod-controls { display: none; }
-#studio-audiobook-generation:has(#studio-render-backend input[value="runpod"]:checked) #studio-runpod-controls {
-    display: flex;
+#studio-audiobook-generation:not(:has(#studio-render-backend input[value="runpod"]:checked)) #studio-runpod-controls {
+    display: none;
 }
 #studio-audiobook-generation:has(#studio-render-backend input[value="runpod"]:checked) .studio-local-render {
     display: none;
@@ -167,7 +166,7 @@ class RunpodPanel:
         self.preference_status = gr.Textbox(
             label="Rendering preferences", value=initial_error, interactive=False, visible=bool(initial_error),
         )
-        with gr.Column(elem_id="studio-runpod-controls", min_width=0), gr.Accordion("Runpod Serverless", open=True):
+        with gr.Accordion("Runpod setup and settings", open=False, elem_id="studio-runpod-controls"):
             self.key = gr.Textbox(label="Runpod API key", type="password", interactive=True)
             self.remember_key = gr.Checkbox(label="Remember API key", info="Encrypt the key for your Windows user.")
             gr.Markdown(
@@ -214,10 +213,12 @@ class RunpodPanel:
             gr.Markdown(
                 "Runpod uses this book's text, cast, and reference recordings. Submitted jobs continue if this app closes."
             )
-            with gr.Row():
-                self.resume = gr.Button("Resume saved Runpod render", size="sm", interactive=False)
-                self.cancel = gr.Button("Cancel saved Runpod render", size="sm", interactive=False)
-            self.saved_status = gr.Textbox(label="Saved Runpod render", interactive=False, visible=False)
+
+    def build_recovery_controls(self):
+        self.saved_status = gr.Textbox(label="Saved Runpod render", interactive=False, visible=False)
+        with gr.Row(visible=False) as self.recovery_actions:
+            self.resume = gr.Button("Resume saved Runpod render", size="sm")
+            self.cancel = gr.Button("Cancel saved Runpod render", size="sm")
 
     @property
     def inputs(self):
@@ -232,7 +233,7 @@ class RunpodPanel:
             except RunpodError as exc:
                 status = str(exc)
         return (
-            gr.update(interactive=bool(status)), gr.update(interactive=bool(status)),
+            gr.update(visible=bool(status)),
             gr.update(value=status, visible=bool(status)),
         )
 
@@ -365,10 +366,10 @@ class RunpodPanel:
                            **event)
         self.forget_s3.click(forget_runpod_s3_credentials, self.endpoint, s3_outputs, **event)
         gr.on([book.change, self.backend.change], self.runpod_snapshot, [book, self.backend],
-              [self.resume, self.cancel, self.saved_status], **event)
+              [self.recovery_actions, self.saved_status], **event)
 
     def bind_refresh(self, event, book):
         event.then(
-            self.runpod_snapshot, [book, self.backend], [self.resume, self.cancel, self.saved_status], api_visibility="private",
+            self.runpod_snapshot, [book, self.backend], [self.recovery_actions, self.saved_status], api_visibility="private",
             queue=False, show_progress="hidden",
         )

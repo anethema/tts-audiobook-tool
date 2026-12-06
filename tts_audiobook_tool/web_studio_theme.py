@@ -139,12 +139,8 @@ html { scrollbar-gutter: stable; }
     background: var(--background-fill-primary);
     box-shadow: var(--studio-shadow);
 }
-.studio-book-sources, .studio-production, .voice-library-layout { gap: 12px; }
-.studio-book-sources > .column { gap: 8px; }
-.studio-projects {
-    padding-inline-start: 16px;
-    border-inline-start: 1px solid var(--border-color-primary);
-}
+.voice-library-layout { gap: 12px; }
+#audiobook-tab .studio-inline-action { align-items: flex-end; }
 .studio-import-file {
     border-style: dashed;
     background: var(--background-fill-secondary);
@@ -170,15 +166,14 @@ html { scrollbar-gutter: stable; }
     overflow-y: auto;
 }
 #line-voice-picker label { align-items: baseline; overflow-wrap: anywhere; }
-@media (max-width: 925px) {
-    .studio-book-sources { flex-direction: column; }
-    .studio-book-sources > * { min-width: 0 !important; width: 100%; }
-    .studio-projects { padding: 12px 0 0; border-inline-start: 0; border-top: 1px solid var(--border-color-primary); }
-}
 @media (max-width: 760px) {
     .voice-library-layout { flex-direction: column; }
     .voice-library-layout > .column { min-width: 0 !important; width: 100%; }
-    .studio-production > * { min-width: min(100%, 260px) !important; }
     .studio-import-file .icon-wrap { display: none; }
+}
+@media (max-width: 560px) {
+    #audiobook-tab .studio-card { padding: 12px; }
+    #audiobook-tab .row { flex-direction: column; }
+    #audiobook-tab .studio-inline-action { align-items: stretch; }
 }
 """

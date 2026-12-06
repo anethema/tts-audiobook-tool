@@ -576,6 +576,7 @@ def test_voice_library_is_the_next_top_level_tab_after_series_builder():
     library_index = labels.index("Series Builder") + 1
     assert labels[library_index] == "Voice Library"
     assert labels.count("Voice Library") == 1
+    assert {"Voice Chat", "Tools"}.isdisjoint(labels)
 
     reference, = (
         block for block in app.blocks.values() if isinstance(block, gr.Audio) and block.label == "Reference audio"
@@ -1094,6 +1095,9 @@ def test_model_install_settings_and_batch_reach_render_callbacks(tmp_path, monke
         rendered.append((model, kwargs["model_options"], kwargs["batch_size"]))
         return reference["path"]
 
+    def cancel_install(*_args, **_kwargs):
+        raise gradio_app.WebModelSetupError("Model setup was stopped.")
+
     def render_sample(model, passage, voice, **kwargs):
         rendered.append((model, kwargs["model_options"]))
         return reference["path"]
@@ -1110,6 +1114,15 @@ def test_model_install_settings_and_batch_reach_render_callbacks(tmp_path, monke
         assert install_event.show_progress_on[0].label == "Installation status"
         sample = Book([BookSection([PhraseGroup([Phrase("Hello.", Reason.SENTENCE)])])])
         ui.state[install_event.inputs[2]._id] = BookSession(sample, str(tmp_path))
+
+        with monkeypatch.context() as cancelled_setup:
+            cancelled_setup.setattr(gradio_app, "install_model", cancel_install)
+            starting, cancelled = await ui.run(install_event, "venv-qwen3tts", ["venv-breeze"], None, True, None, False)
+        assert starting[-1]["interactive"] is True
+        assert cancelled[-3]["value"] == "Model setup was stopped."
+        assert cancelled[-2]["interactive"] is True
+        assert cancelled[-1]["interactive"] is False
+
         _, changed = await ui.run(install_event, "venv-qwen3tts", ["venv-breeze"], None, True, None, False)
         assert changed[2]["value"] == "venv-qwen3tts"
         assert changed[3]["value"] == ["venv-breeze", "venv-qwen3tts"]

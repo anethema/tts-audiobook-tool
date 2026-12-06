@@ -77,7 +77,7 @@ The app automatically saves your open book, voice assignments, and analysis and 
 
 Use **Save new project** to keep a named copy you can reopen after switching books or browsers. Under **Manage projects**, use **Copy from console** to import a recent console project or create a new project from settings embedded in an ABR audio export. To identify speakers, configure a chat completions endpoint and click **Analyze book**. The app identifies speakers in book order. When you request dialogue performance cues, it can analyze delivery for already labeled passages while it identifies speakers in later chunks. **Concurrent remote analysis requests** defaults to 20. Choose 1 for the original single request per chunk. Local Qwen runs sequentially. The console reports progress and elapsed time. Choose voices for the identified characters locally, then review or correct their dialogue assignments. Saved projects omit the API key.
 
-Generate selected lines or the entire audiobook. Reopen a saved project with the same generation settings to continue where you left off. **Review and export generated audio** lets you listen to takes, export M4B or FLAC, and open the synchronized reader. **Voice Chat**, **Tools**, and **Settings** include conversation and echo, standalone file processing, and speech and Whisper runtime controls.
+Generate selected lines or the entire audiobook. Reopen a saved project with the same generation settings to continue where you left off. **Review and export generated audio** lets you listen to takes, export M4B or FLAC, and open the synchronized reader. **Settings** includes speech and Whisper runtime controls.
 
 ### How to create an audiobook (quick summary)
 

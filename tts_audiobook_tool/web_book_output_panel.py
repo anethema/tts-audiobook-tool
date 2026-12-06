@@ -24,10 +24,10 @@ from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettingsError, loa
 
 def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
     with gr.Accordion("Review and export generated audio", open=False):
-        with gr.Row():
+        with gr.Row(equal_height=False, elem_classes="studio-inline-action"):
             runs = gr.Dropdown(label="Rendering", choices=[], interactive=True, scale=5)
             refresh = gr.Button("Find renderings", scale=1)
-        with gr.Row():
+        with gr.Row(equal_height=False, elem_classes="studio-inline-action"):
             line = gr.Number(label="Line number", value=1, minimum=1, precision=0)
             review = gr.Button("Review line")
         line_text = gr.Textbox(label="Text from this rendering", interactive=False, visible=False)
@@ -48,15 +48,16 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
                     label="Loudness", choices=[(item.value.label, item.value.id) for item in NormalizationType],
                     value=list(NormalizationType)[0].value.id,
                 )
+            with gr.Row():
                 pauses = gr.Dropdown(
                     label="Pauses between segments", choices=[(item.value.label, item.value.id) for item in ReasonPauseTypes],
                     value=ReasonPauseTypes.default().value.id,
                 )
-            with gr.Row():
                 treble = gr.Dropdown(
                     label="Treble EQ", choices=[(item.id.capitalize(), item.id) for item in HighShelfEq],
                     value=HighShelfEq.DISABLED.id,
                 )
+            with gr.Row():
                 room_tone = gr.Dropdown(
                     label="Room tone", choices=[(item.label, item.id) for item in RoomTone], value=RoomTone.get_default().id,
                 )
@@ -66,8 +67,9 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
                 )
             with gr.Row():
                 section_effect = gr.Checkbox(label="Section break sound effect", value=PROJECT_DEFAULT_BREAK_EFFECT)
-                subdivisions = gr.Checkbox(label="Reader uses phrase subdivisions", value=False)
                 sentence_pause = gr.Checkbox(label="Minimum pause at sentence boundaries", value=False)
+            with gr.Row():
+                subdivisions = gr.Checkbox(label="Reader uses phrase subdivisions", value=False)
                 upsample = gr.Checkbox(label="Generative upsampling with LavaSR v2", value=False)
             with gr.Row():
                 limit_gaps = gr.Checkbox(label="Limit long silences", value=PROJECT_DEFAULT_LIMIT_SILENCE_GAPS)
@@ -75,9 +77,8 @@ def create_book_output_panel(book: gr.State, *, private_event: dict) -> None:
                     label="Maximum silence in seconds", value=PROJECT_DEFAULT_LIMIT_SILENCE_GAPS_DURATION,
                     minimum=SILENCE_GAP_DURATION_MIN, maximum=SILENCE_GAP_DURATION_MAX,
                 )
-        with gr.Row():
-            export = gr.Button("Export line range", variant="primary")
-            export_history = gr.Dropdown(label="Saved exports", choices=[], interactive=True, scale=4)
+        export = gr.Button("Export line range", variant="primary")
+        export_history = gr.Dropdown(label="Saved exports", choices=[], interactive=True)
         status = gr.Textbox(label="Review and export status", interactive=False, visible=False)
         download = gr.File(label="Download export", interactive=False, visible=False)
         reader = gr.HTML(visible=False)

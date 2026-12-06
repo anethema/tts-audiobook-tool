@@ -75,7 +75,7 @@ class VoicePanel:
             with gr.Column(scale=3, min_width=280, elem_classes="studio-card"):
                 self.selected = gr.Dropdown(
                     label="Saved voice", choices=[], interactive=True,
-                    info="The active voice is used for audiobook narration, Text Sample, and Voice Chat.",
+                    info="The active voice is used for audiobook narration and Text Sample.",
                 )
                 self.reference = gr.Audio(
                     sources=["upload", "microphone"], type="filepath", label="Reference audio", editable=False,

@@ -1,6 +1,6 @@
 # Gradio console parity
 
-The browser interface should cover each console workflow with the same project, audio, and model semantics. The console menus and their supporting modules are the reference for behavior. Use a disposable project and synthetic audio for browser checks. Reserve provider calls, model downloads, and expensive renders for cases that require them.
+The browser interface follows the console's project, audio, and model semantics for the workflows below. The console menus and their supporting modules are the reference for behavior. Use a disposable project and synthetic audio for browser checks. Reserve provider calls, model downloads, and expensive renders for cases that require them.
 
 ## Project and text
 
@@ -57,21 +57,15 @@ The browser interface should cover each console workflow with the same project, 
 
 For a line-by-line Breeze comparison, set a **Seed** under **Speech Models** and click **Apply model settings**. Use batch size 1, maximum retries 0, and leave **Generate new takes for this range** unchecked in both renders. Breeze seeds each batch, and retries and new takes deliberately draw fresh seeds.
 
-## Playback, chat, preferences, and tools
+## Playback and preferences
 
 | Console function | Browser coverage |
 | --- | --- |
 | Realtime playback, line range, and save output | Browser streaming for a selected range with cached-take reuse, temporary audio generation, and optional FLAC download. |
-| Voice chat, microphone and text inputs, echo, prompts, streaming, and saved input/output | Session chat with editable microphone transcripts, typed messages, echo, custom prompts, streamed text and downloadable reply audio. |
 | Whisper model and device | Runtime selectors for generation validation and CPU reference transcription. |
-| LLM endpoint, model, key, and request settings | OpenAI-compatible endpoint, pasted key, model, reasoning effort and separate extra parameters for casting and chat. |
+| LLM endpoint, model, key, and request settings | OpenAI-compatible endpoint, pasted key, model, reasoning effort and extra request parameters for casting. |
 | AAC bitrate and imported voice silence limit | AAC bitrate is available for range export and as a saved automatic export preference. Named voices can cap internal silence in reference audio. |
 | Save generation logs and contextual hints | Project generation logs can be captured and downloaded. Console hint preferences remain pending. |
-| Enhance an existing audiobook with synchronized text | Available under Tools with a cached CPU Whisper model. Alignment tested with mocked transcription. |
-| Extract book text | Tools accepts the same book document formats as Audiobook and Series Builder. |
-| Concatenate audio files | Available under Tools. |
-| Transcode app FLAC to M4B and preserve metadata | Available under Tools. |
-| Speed up a voice sample | Available under Tools. |
 
 ## Verification
 

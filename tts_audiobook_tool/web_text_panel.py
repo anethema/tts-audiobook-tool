@@ -44,9 +44,9 @@ class TextImportPanel:
             label="Book document", file_types=list(BOOK_DOCUMENT_SUFFIXES), height=92, elem_classes="studio-import-file",
         )
         self.pasted_text = gr.Textbox(label="Book text", lines=8, visible=False)
-        self.load = gr.Button("Import book text")
         with gr.Accordion("Segmentation settings", open=False):
             self.language, self.max_words, self.strategy, self.dialogue = _segmentation_controls("Book language code")
+        self.load = gr.Button("Import book text")
         self.settings_outputs = [self.language, self.max_words, self.strategy, self.dialogue]
         self.inputs = [self.source, self.document, self.pasted_text, *self.settings_outputs]
 
@@ -80,7 +80,7 @@ class SectionTextPanel:
     def __init__(self, formatting_upload: gr.File | None = None):
         with gr.Accordion("Review and edit text", open=False, visible=False) as panel:
             self.section = gr.Dropdown(label="Book section", choices=[], interactive=True)
-            with gr.Row():
+            with gr.Row(equal_height=False, elem_classes="studio-inline-action"):
                 self.search = gr.Textbox(label="Find text in section", scale=3)
                 self.find = gr.Button("Find", scale=1)
             self.line = gr.Dropdown(label="Text line", choices=[], interactive=True)
@@ -89,7 +89,7 @@ class SectionTextPanel:
                 self.apply = gr.Button("Apply edit", interactive=False)
                 self.delete = gr.Button("Delete line", interactive=False)
                 self.join = gr.Button("Join next line", interactive=False)
-            with gr.Row():
+            with gr.Row(equal_height=False, elem_classes="studio-inline-action"):
                 self.boundary = gr.Dropdown(label="Split after phrase", choices=[], interactive=False, scale=3)
                 self.split = gr.Button("Split line", interactive=False)
             with gr.Accordion("Book and section settings", open=False):
@@ -102,7 +102,7 @@ class SectionTextPanel:
                     self.split_section = gr.Button("Start section at selected line", size="sm", interactive=False)
                     self.join_previous_section = gr.Button("Join previous section", size="sm", interactive=False)
                     self.join_next_section = gr.Button("Join next section", size="sm", interactive=False)
-                with gr.Row():
+                with gr.Row(equal_height=False, elem_classes="studio-inline-action"):
                     self.project_language = gr.Textbox(label="Project language code", scale=3)
                     self.apply_language = gr.Button("Apply language", scale=1)
             with gr.Accordion("Resegment current text", open=False):
