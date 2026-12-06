@@ -62,6 +62,8 @@ venv-breeze/bin/python -m tts_audiobook_tool.gradio_app
 
 Open http://127.0.0.1:7862 in your browser. **Speech Models** shows the local catalog, including models you can install through the interface on x86-64 Linux or WSL. Apply synthesis settings for each model there. **Text Sample** can render the same passage with multiple models for side-by-side playback. The audiobook batch recommendation uses the model's benchmark and current free GPU memory. You can override it under **Generation settings**.
 
+In **Audiobook generation**, select **Runpod** to render with Breeze TTS 2 and Whisper on your own Serverless endpoint. See the [Runpod deployment and recovery guide](deploy/runpod/README.md).
+
 Drop an EPUB, TXT, Markdown, HTML/XHTML, or Word DOCX into the book uploader, or choose **Paste text** to try a passage. The app detects the file type. Choose segmentation settings before import, then review and edit individual lines. The voice library saves a name, reference audio, editable transcript, crop, delivery settings and audio effects. Uploading or recording a reference starts transcription with cached Whisper. Assign saved voices to characters or directly to selected lines.
 
 #### Reuse a cast across books

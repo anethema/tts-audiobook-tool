@@ -302,8 +302,11 @@ def _project_state(
     remote_selection: RemoteTtsSelection | None = None,
     voice_labels: list[str] | None = None,
     on_console: Callable[[str], None] | None = None,
+    external_generation: bool = False,
 ) -> Iterator[State]:
     from tts_audiobook_tool.menus.voice.voice_menu_shared import VoiceMenuShared
+    from types import SimpleNamespace
+    from typing import cast
 
     labels = voice_labels or [_voice_label(index, voice.name) for index, voice in enumerate(voices)]
     project = None
@@ -346,16 +349,21 @@ def _project_state(
         if remote_selection is not None:
             prefs.remote_tts_url = remote_selection.endpoint
             prefs.tts_force_cpu = False
-        state = State.for_worker(prefs)
-        if runtime_settings.force_cpu and remote_selection is None:
-            try:
-                Tts.get_best_supported_device_type(model)
-            except RuntimeError as error:
-                raise WebRenderError(str(error)) from error
-        state.project = project
-        blockers = readiness.get_tts_blockers(project)
-        if blockers:
-            raise WebRenderError(blockers[0].verbose)
+        if external_generation:
+            # Only prepare the native export project. Binding a State here
+            # probes the host model and changes the interactive TTS selection.
+            state = cast(State, SimpleNamespace(project=project, prefs=prefs))
+        else:
+            state = State.for_worker(prefs)
+            if runtime_settings.force_cpu and remote_selection is None:
+                try:
+                    Tts.get_best_supported_device_type(model)
+                except RuntimeError as error:
+                    raise WebRenderError(str(error)) from error
+            state.project = project
+            blockers = readiness.get_tts_blockers(project)
+            if blockers:
+                raise WebRenderError(blockers[0].verbose)
         voice_indices = {0}
         if book is not None:
             indices = range(len(book.phrase_groups)) if generation_indices is None else generation_indices

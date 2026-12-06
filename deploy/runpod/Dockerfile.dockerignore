@@ -1,0 +1,7 @@
+**
+!requirements-breeze.txt
+!requirements-gradio.txt
+!tts_audiobook_tool/
+!tts_audiobook_tool/**
+**/__pycache__/
+**/*.pyc

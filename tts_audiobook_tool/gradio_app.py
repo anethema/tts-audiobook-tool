@@ -75,6 +75,10 @@ from tts_audiobook_tool.web_render import RenderVoice, WebRenderError, character
 from tts_audiobook_tool.web_reader import reader_mount
 from tts_audiobook_tool.web_remote_models import REMOTE_MODEL_ID, WebRemoteTtsError
 from tts_audiobook_tool.web_remote_panel import RemoteModelPanel
+from tts_audiobook_tool.web_runpod import RunpodError, cancel_runpod_render
+from tts_audiobook_tool.web_runpod_panel import (
+    BREEZE_MODEL_ID, LOCAL, RUNPOD, RUNPOD_CSS, RunpodPanel, render_runpod_book, runpod_credentials, runpod_message,
+)
 from tts_audiobook_tool.web_runtime_panel import create_runtime_panel
 from tts_audiobook_tool.web_runtime_settings import WebRuntimeSettingsError
 from tts_audiobook_tool.web_series_cast import (
@@ -135,7 +139,7 @@ REASONING_EFFORTS = [
     ("Extra high", "xhigh"),
     ("Maximum", "max"),
 ]
-CSS = STUDIO_CSS + ACTIVITY_CSS
+CSS = STUDIO_CSS + ACTIVITY_CSS + RUNPOD_CSS
 
 
 def _book_summary(session: BookSession) -> str:
@@ -200,15 +204,16 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
     model_labels = {model_id: label for label, model_id in model_choices}
     default_model = local_choices[0][1] if local_choices else None
     profile_ids = {profile.model_id for profile in model_profiles()}
-    running_jobs: dict[SessionActivity, Event] = {}
+    running_jobs: dict[SessionActivity, tuple[Event, str | None]] = {}
     running_jobs_lock = Lock()
     activity_panel = ActivityPanel(terminal_log=terminal_log)
 
     @contextmanager
-    def running_job(request: gr.Request):
+    def running_job(request: gr.Request, *, runpod_project: str | None = None):
         activity = activity_panel.session(request.session_hash)
+        cancel = Event()
         with running_jobs_lock:
-            cancel = running_jobs[activity] = Event()
+            running_jobs[activity] = (cancel, runpod_project)
         try:
             yield cancel
         finally:
@@ -217,8 +222,8 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
 
     def stop_generation(request: gr.Request):
         with running_jobs_lock:
-            if cancel := running_jobs.get(activity_panel.session(request.session_hash)):
-                cancel.set()
+            if job := running_jobs.get(activity_panel.session(request.session_hash)):
+                job[0].set()
 
     key_saved = "**LLM key saved for this endpoint.**"
     key_missing = "**No LLM key saved for this endpoint.**"
@@ -394,10 +399,14 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                                     cast_draft_role = gr.State(None)
                                 cast_language = gr.Textbox(value="en", visible=False)
 
-                            with gr.Column(scale=1, min_width=275, elem_classes="studio-card"):
+                            with gr.Column(
+                                scale=1, min_width=275, elem_id="studio-audiobook-generation", elem_classes="studio-card",
+                            ):
                                 gr.Markdown("## Audiobook generation", elem_classes="studio-card-heading")
+                                runpod_panel = RunpodPanel()
                                 book_model = gr.Dropdown(
-                                    choices=model_choices, value=default_model, label="Speech model", interactive=True
+                                    choices=model_choices, value=default_model, label="Speech model", interactive=True,
+                                    elem_classes="studio-local-render",
                                 )
                                 with gr.Row():
                                     generate_book = gr.Button(
@@ -412,7 +421,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                                 with gr.Accordion("Generation settings", open=False):
                                     use_performance_cues = gr.Checkbox(
                                         label="Use saved Breeze performance cues", value=True,
-                                        info="For local Breeze TTS 2 generation and realtime playback.",
+                                        info="For Breeze TTS 2 generation and local realtime playback.",
                                     )
                                     validate_audio = gr.Checkbox(value=True, label="Validate audio with Whisper")
                                     with gr.Row():
@@ -428,7 +437,9 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                                             value=PROJECT_BATCH_SIZE_DEFAULT, precision=0, minimum=1,
                                             maximum=PROJECT_BATCH_SIZE_MAX, label="Batch size",
                                         )
-                                    use_recommended_batch = gr.Button("Use recommended batch size", size="sm")
+                                    use_recommended_batch = gr.Button(
+                                        "Use recommended batch size", size="sm", elem_classes="studio-local-render",
+                                    )
                                     auto_concat = gr.Checkbox(value=True, label="Export M4B when all lines are ready")
                                     with gr.Row():
                                         first_line = gr.Number(value=1, precision=0, minimum=1, label="First line")
@@ -543,6 +554,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
         text_import.bind(event_options=PRIVATE_EVENT)
         line_voice_panel.bind(app, book, event_options=PRIVATE_EVENT, series_scope=series_scope)
         remote_panel.bind(event_options=PRIVATE_EVENT)
+        runpod_panel.bind(app, book)
 
         def save_llm_key(endpoint, key):
             try:
@@ -721,7 +733,7 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
                 message += " Could not prepare the saved audiobook download."
             installed = loaded.model_id in model_labels
             if not installed:
-                message += " Choose an installed speech model to generate audio."
+                message += " The saved speech model is unavailable locally."
             return (
                 *present_book(loaded.session, loaded.voices, saved_export=saved_export),
                 saved_id, gr.update(interactive=True), gr.update(interactive=saved_id is not None),
@@ -1636,58 +1648,20 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             **PRIVATE_EVENT,
         )
 
-        def generate_audiobook(
-            session, voices, model, validate, batch, settings,
-            strictness, retries, export, first, last, regenerate, performance_cues, character_voices,
-            force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
-            remote_endpoint, remote_config,
-            request: gr.Request, *narrator_fields,
-        ):
-            if session is None or model not in model_labels:
-                yield (
-                    gr.update(value="Import book text and choose an installed speech model.", visible=True),
-                    gr.skip(), gr.skip(),
-                )
-                return
-            if problem := book_cast_problem(session, first_line=first, last_line=last):
-                yield voice_status(problem), gr.skip(), gr.skip()
-                return
-            try:
-                narrator = voice_panel.snapshot(*narrator_fields)
-                runtime = runtime_panel.snapshot(
-                    force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
-                )
-                remote = remote_panel.selection_for(remote_endpoint, remote_config) if model == REMOTE_MODEL_ID else None
-            except (WebRenderError, WebRuntimeSettingsError, WebRemoteTtsError) as exc:
-                yield voice_status(str(exc)), gr.skip(), gr.skip()
-                return
-            with running_job(request) as cancel:
+        def follow_audiobook_render(session, label, render, request, *, runpod_key=""):
+            with running_job(request, runpod_project=session.project_dir if runpod_key else None) as cancel:
                 activity = activity_panel.session(request.session_hash)
                 activity.start_book()
-                activity.write(f"\nGenerating audiobook with {model_labels[model]}\n")
+                activity.write(f"\nGenerating audiobook with {label}\n")
+                status = "Generating audiobook on Runpod." if runpod_key else "Generating audiobook."
                 yield (
-                    gr.update(value="Generating audiobook.", visible=True), gr.skip(), gr.update(interactive=True)
+                    gr.update(value=status, visible=True), gr.skip(), gr.update(interactive=True)
                 )
                 try:
-                    result = render_model_book(
-                        model,
-                        session,
-                        {**voices, "NARRATOR": narrator},
-                        on_telemetry=activity.update_book,
-                        on_console=activity.write,
-                        cancel_event=cancel,
-                        validate_audio=validate,
-                        batch_size=batch or PROJECT_BATCH_SIZE_DEFAULT,
-                        model_options=settings.get(model),
-                        strictness=strictness or None, max_retries=retries, auto_concat=export,
-                        first_line=first, last_line=last, regenerate=regenerate,
-                        performance_cues=performance_cues, character_voices=character_voices,
-                        runtime_settings=runtime,
-                        **({"remote_selection": remote} if remote is not None else {}),
-                    )
+                    result = render(cancel, activity)
                     cached_result = audiobook.move_resource_to_block_cache(result) if result else None
-                except ModelRunError as exc:
-                    message = str(exc)
+                except (ModelRunError, RunpodError) as exc:
+                    message = runpod_message(str(exc), runpod_key)
                 except Exception:
                     message = "Could not generate the audiobook."
                 else:
@@ -1708,18 +1682,124 @@ def build_app(*, terminal_log: bool = False) -> gr.Blocks:
             activity.write(message + "\n")
             yield gr.update(value=message, visible=True), gr.skip(), gr.update(interactive=False)
 
-        save_then_start(generate_book).success(
+        def generate_audiobook(
+            session, voices, model, validate, batch, settings,
+            strictness, retries, export, first, last, regenerate, performance_cues, character_voices,
+            force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
+            remote_endpoint, remote_config, backend, endpoint_id, pasted_key, parallel_submissions,
+            request: gr.Request, *narrator_fields,
+        ):
+            if session is None or not session.book.sections:
+                yield voice_status("Import book text before generating an audiobook."), gr.skip(), gr.skip()
+                return
+            if backend not in (LOCAL, RUNPOD) or (backend == LOCAL and model not in model_labels):
+                yield voice_status("Choose an available speech model for local generation."), gr.skip(), gr.skip()
+                return
+            if problem := book_cast_problem(session, first_line=first, last_line=last):
+                yield voice_status(problem), gr.skip(), gr.skip()
+                return
+            is_runpod = backend == RUNPOD
+            key = (pasted_key or "").strip() if is_runpod else ""
+            try:
+                narrator = voice_panel.snapshot(*narrator_fields)
+                runtime = runtime_panel.snapshot(
+                    force_cpu, whisper_model, whisper_device, save_generation_logs, aac_bitrate, checkpoint_format,
+                )
+                if is_runpod:
+                    endpoint_id, key = runpod_credentials(endpoint_id, pasted_key)
+                remote = (remote_panel.selection_for(remote_endpoint, remote_config)
+                          if not is_runpod and model == REMOTE_MODEL_ID else None)
+            except (RunpodError, StoredApiKeyError, WebRenderError, WebRuntimeSettingsError, WebRemoteTtsError) as exc:
+                yield voice_status(runpod_message(str(exc), key)), gr.skip(), gr.skip()
+                return
+
+            cast_voices = {**voices, "NARRATOR": narrator}
+            options = dict(
+                validate_audio=validate, batch_size=batch or PROJECT_BATCH_SIZE_DEFAULT,
+                model_options=settings.get(BREEZE_MODEL_ID if is_runpod else model),
+                strictness=strictness or None, max_retries=retries, auto_concat=export,
+                first_line=first, last_line=last, regenerate=regenerate,
+                performance_cues=performance_cues, character_voices=character_voices, runtime_settings=runtime,
+            )
+
+            def render(cancel, activity):
+                if is_runpod:
+                    return render_runpod_book(
+                        session, cast_voices, endpoint_id=endpoint_id, api_key=key, max_in_flight=parallel_submissions,
+                        on_telemetry=activity.update_book, on_status=lambda status: activity.write(status + "\n"),
+                        cancel_event=cancel, **options,
+                    )
+                return render_model_book(
+                    model, session, cast_voices, on_telemetry=activity.update_book,
+                    on_console=activity.write, cancel_event=cancel, **options,
+                    **({"remote_selection": remote} if remote is not None else {}),
+                )
+
+            label = "Breeze TTS 2 on Runpod" if is_runpod else model_labels[model]
+            yield from follow_audiobook_render(session, label, render, request, runpod_key=key)
+
+        generated = save_then_start(generate_book).success(
             generate_audiobook,
             [
                 book, cast, book_model, validate_audio, batch_size, model_settings,
                 validation_strictness, max_retries, auto_concat, first_line, last_line, regenerate_lines,
                 use_performance_cues, character_voices,
-                *runtime_panel.inputs, *remote_panel.selection_inputs, *voice_panel.inputs,
+                *runtime_panel.inputs, *remote_panel.selection_inputs, *runpod_panel.inputs, *voice_panel.inputs,
             ],
             [book_status, audiobook, stop_book],
             show_progress="hidden",
             **PRIVATE_EVENT,
         )
+        runpod_panel.bind_refresh(generated, book)
+
+        def resume_runpod_audiobook(session, backend, endpoint_id, pasted_key, request: gr.Request):
+            if session is None or backend != RUNPOD:
+                yield voice_status("Open a book and select Runpod to resume its saved render."), gr.skip(), gr.skip()
+                return
+            try:
+                endpoint_id, key = runpod_credentials(endpoint_id, pasted_key)
+            except (RunpodError, StoredApiKeyError) as exc:
+                yield voice_status(runpod_message(str(exc), (pasted_key or "").strip())), gr.skip(), gr.skip()
+                return
+
+            def render(cancel, activity):
+                return render_runpod_book(
+                    session, {}, endpoint_id=endpoint_id, api_key=key, resume=True, cancel_event=cancel,
+                    on_telemetry=activity.update_book, on_status=lambda status: activity.write(status + "\n"),
+                )
+
+            yield from follow_audiobook_render(session, "Breeze TTS 2 on Runpod", render, request, runpod_key=key)
+
+        resumed = runpod_panel.resume.click(
+            resume_runpod_audiobook, [book, runpod_panel.backend, runpod_panel.endpoint, runpod_panel.key],
+            [book_status, audiobook, stop_book], show_progress="hidden", **PRIVATE_EVENT,
+        )
+        runpod_panel.bind_refresh(resumed, book)
+
+        def cancel_saved_runpod_render(session, backend, endpoint_id, pasted_key, request: gr.Request):
+            if session is None or backend != RUNPOD:
+                return voice_status("Open a book and select Runpod to cancel its saved render.")
+            activity = activity_panel.session(request.session_hash)
+            with running_jobs_lock:
+                job = running_jobs.get(activity)
+                if job is not None and job[1] == session.project_dir:
+                    job[0].set()
+                    return voice_status("Runpod cancellation requested.")
+            key = (pasted_key or "").strip()
+            try:
+                endpoint_id, key = runpod_credentials(endpoint_id, pasted_key)
+                status = cancel_runpod_render(session, endpoint_id=endpoint_id, api_key=key)
+            except (RunpodError, StoredApiKeyError) as exc:
+                status = str(exc)
+            except Exception:
+                status = "Could not cancel the saved Runpod render."
+            return voice_status(runpod_message(status, key))
+
+        cancelled_runpod = runpod_panel.cancel.click(
+            cancel_saved_runpod_render, [book, runpod_panel.backend, runpod_panel.endpoint, runpod_panel.key],
+            book_status, api_visibility="private", queue=False, show_progress="hidden",
+        )
+        runpod_panel.bind_refresh(cancelled_runpod, book)
 
         def compare_samples(
             models, text, language, settings, force_cpu, whisper_model, whisper_device, save_generation_logs,

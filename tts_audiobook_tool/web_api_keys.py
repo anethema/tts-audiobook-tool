@@ -1,4 +1,4 @@
-"""Save browser LLM credentials under the current Windows user's DPAPI profile."""
+"""Save browser credentials under the current Windows user's DPAPI profile."""
 
 from base64 import b64decode, b64encode
 from hashlib import sha256
@@ -46,7 +46,7 @@ def _is_loopback(hostname: str) -> bool:
         return False
 
 
-def _endpoint_digest(endpoint: str, key: str) -> bytes:
+def _endpoint_digest(endpoint: str, key: str, namespace: str) -> bytes:
     invalid_endpoint = "Enter a full HTTP or HTTPS chat completions URL without credentials or a fragment."
     if not isinstance(endpoint, str):
         raise StoredApiKeyError(invalid_endpoint)
@@ -68,6 +68,8 @@ def _endpoint_digest(endpoint: str, key: str) -> bytes:
         raise StoredApiKeyError(invalid_endpoint) from None
     if address.scheme == "http" and not _is_loopback(hostname):
         raise StoredApiKeyError("Use HTTPS to save an API key for a non-loopback endpoint.")
+    if namespace:
+        raw_endpoint = namespace.encode("ascii") + b"\0" + raw_endpoint
     return sha256(raw_endpoint).digest()
 
 
@@ -80,9 +82,11 @@ def _storage_directory() -> Path:
     return root / APP_NAME / "web-api-keys"
 
 
-def _key_location(endpoint: str, *, create: bool = False, key: str = "") -> tuple[Path, bytes] | None:
+def _key_location(
+    endpoint: str, *, create: bool = False, key: str = "", namespace: str = "",
+) -> tuple[Path, bytes] | None:
     try:
-        digest = _endpoint_digest(endpoint, key)
+        digest = _endpoint_digest(endpoint, key, namespace)
     except StoredApiKeyError:
         if create:
             raise
@@ -132,12 +136,12 @@ def _run_dpapi(method: str, digest: bytes, data: bytes) -> bytes:
         raise StoredApiKeyError(_DPAPI_ERROR) from None
 
 
-def save_api_key(endpoint: str, key: str) -> None:
+def save_api_key(endpoint: str, key: str, *, namespace: str = "") -> None:
     """Encrypt the pasted key and replace any saved key for the exact URL."""
     key = key.strip() if isinstance(key, str) else ""
     if not _KEY_PATTERN.fullmatch(key):
         raise StoredApiKeyError("Paste a valid API key before saving.")
-    location = _key_location(endpoint, create=True, key=key)
+    location = _key_location(endpoint, create=True, key=key, namespace=namespace)
     assert location is not None
     path, digest = location
     ciphertext = _run_dpapi("Protect", digest, key.encode("ascii"))
@@ -156,9 +160,9 @@ def save_api_key(endpoint: str, key: str) -> None:
         raise StoredApiKeyError(_FILE_ERROR) from None
 
 
-def load_api_key(endpoint: str) -> str:
+def load_api_key(endpoint: str, *, namespace: str = "") -> str:
     """Unlock the key for the exact URL, or return an empty string when absent."""
-    location = _key_location(endpoint)
+    location = _key_location(endpoint, namespace=namespace)
     if location is None:
         return ""
     path, digest = location
@@ -178,9 +182,9 @@ def load_api_key(endpoint: str) -> str:
     return key
 
 
-def has_api_key(endpoint: str) -> bool:
+def has_api_key(endpoint: str, *, namespace: str = "") -> bool:
     """Report saved ciphertext without unlocking or returning the key."""
-    location = _key_location(endpoint)
+    location = _key_location(endpoint, namespace=namespace)
     if location is None:
         return False
     try:
@@ -191,9 +195,9 @@ def has_api_key(endpoint: str) -> bool:
         raise StoredApiKeyError(_FILE_ERROR) from None
 
 
-def forget_api_key(endpoint: str) -> None:
+def forget_api_key(endpoint: str, *, namespace: str = "") -> None:
     """Remove the saved ciphertext for the exact URL, if present."""
-    location = _key_location(endpoint)
+    location = _key_location(endpoint, namespace=namespace)
     if location is None:
         return
     try:
